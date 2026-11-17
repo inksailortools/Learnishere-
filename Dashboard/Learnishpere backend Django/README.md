@@ -67,6 +67,16 @@ Set `PAYMENT_PROVIDER=razorpay`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `
 | GET | `/api/orders/` | Student's own orders |
 | GET | `/api/enrollments/my-courses/` | Student's active purchased courses |
 | GET | `/api/enrollments/my-courses/{enrollment_id}/lessons/{lesson_id}/` | Protected lesson resource for an active enrolment |
+| POST | `/api/enrollments/my-courses/{enrollment_id}/lessons/{lesson_id}/playback-token/` | Short-lived RS256 signed Mux playback, thumbnail, and storyboard tokens |
+| GET/POST | `/api/enrollments/my-courses/{enrollment_id}/lessons/{lesson_id}/progress/` | Retrieve or update verified student video playback progress |
+| GET | `/api/enrollments/my-courses/{enrollment_id}/documents/{document_id}/access/` | Short-lived presigned private S3 PDF view/download URL |
+| GET | `/api/admin/mux/videos/` | Super Admin video library and lessons missing videos |
+| POST | `/api/admin/mux/uploads/` | Create a Mux Direct Upload URL (`playback_policy: ["signed"]`) |
+| GET/POST | `/api/admin/mux/uploads/{video_id}/` | Poll status, complete upload, cancel, attach/detach, preview, or delete |
+| POST | `/api/webhooks/mux/` | Verified, idempotent Mux webhook receiver |
+| POST | `/api/admin/s3/presign-upload/` | Create a short-lived presigned S3 PUT URL for PDFs/documents |
+| GET/POST | `/api/admin/s3/documents/{document_id}/` | Confirm S3 upload, attach to lesson, or delete |
+| GET | `/api/admin/s3/documents/{document_id}/access/` | Super Admin short-lived presigned S3 document preview |
 
 Course prices remain unavailable until configured by an administrator. Configure course content and protected resources before publishing learning materials. This repository does not include production course media, legal tax settings, an approved live Razorpay account, or live payment credentials. Passing local tests is not a production-readiness claim.
 

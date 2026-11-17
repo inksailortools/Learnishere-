@@ -8,7 +8,7 @@ export type AuthUser = {
 };
 
 const apiBase =
-  process.env.DJANGO_API_INTERNAL_URL || "http://127.0.0.1:8000/api";
+  process.env.DJANGO_API_INTERNAL_URL || "http://127.0.0.1:8001/api";
 const publicOrigin =
   process.env.PUBLIC_SITE_ORIGIN ||
   (process.env.NODE_ENV === "development"

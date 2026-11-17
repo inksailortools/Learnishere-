@@ -4,12 +4,16 @@ from .models import (
     Course,
     CourseLesson,
     CourseModule,
+    CourseResourceDocument,
     Coupon,
     Enrollment,
+    LessonProgress,
+    MuxVideoAsset,
     Order,
     OrderItem,
     Payment,
     Refund,
+    VideoAuditLog,
     WebhookEvent,
 )
 
@@ -95,3 +99,33 @@ class WebhookEventAdmin(admin.ModelAdmin):
     list_display = ("event_id", "event_type", "processed_at")
     search_fields = ("event_id", "event_type")
     readonly_fields = tuple(field.name for field in WebhookEvent._meta.fields)
+
+
+@admin.register(MuxVideoAsset)
+class MuxVideoAssetAdmin(admin.ModelAdmin):
+    list_display = ("filename", "status", "asset_id", "upload_id", "playback_id", "duration_seconds", "course", "created_at", "ready_at")
+    list_filter = ("status", "playback_policy", "created_at")
+    search_fields = ("filename", "asset_id", "upload_id", "playback_id")
+    readonly_fields = ("created_at", "updated_at", "ready_at")
+
+
+@admin.register(CourseResourceDocument)
+class CourseResourceDocumentAdmin(admin.ModelAdmin):
+    list_display = ("title", "filename", "status", "file_size", "course", "lesson", "created_at")
+    list_filter = ("status", "content_type")
+    search_fields = ("title", "filename", "s3_key")
+
+
+@admin.register(LessonProgress)
+class LessonProgressAdmin(admin.ModelAdmin):
+    list_display = ("student", "lesson", "completion_percentage", "completed", "last_watched_position", "total_watch_time", "last_watched_at")
+    list_filter = ("completed",)
+    search_fields = ("student__email", "lesson__title")
+
+
+@admin.register(VideoAuditLog)
+class VideoAuditLogAdmin(admin.ModelAdmin):
+    list_display = ("action", "actor", "mux_video", "lesson", "created_at")
+    list_filter = ("action", "created_at")
+    readonly_fields = tuple(field.name for field in VideoAuditLog._meta.fields)
+

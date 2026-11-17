@@ -5,6 +5,7 @@ import {
   CommerceApiError,
   formatCoursePrice,
   loadRazorpay,
+  type CheckoutOrder,
   type CheckoutQuote,
   type CommerceCourse,
 } from "../lib/commerce";
@@ -103,12 +104,15 @@ export function CourseDetailPage({
           <p>{activeCourse.description}</p>
           <div className="course-hero-meta">
             <span><Icon name="clock" />{activeCourse.duration || "Flexible schedule"}</span>
-            <span><Icon name="level" />{activeCourse.difficulty || "All levels"}</span>
-            <span><Icon name="globe" />Online learning</span>
+            <span><Icon name="level" />{activeCourse.difficulty || activeCourse.level || "All levels"}</span>
+            <span><Icon name="globe" />Instructor: {activeCourse.instructor?.name || "LearnIsphere Faculty"}</span>
+          </div>
+          <div className="course-hero-price">
+            <CoursePrice course={activeCourse} />
           </div>
           <div className="hero-actions">
             <button className="button" disabled={!activeCourse.purchasable} onClick={() => buyNow(activeCourse)}>
-              Buy now <Icon name="arrow" />
+              Buy Now <Icon name="arrow" />
             </button>
             <button className="button secondary" disabled={!activeCourse.purchasable} onClick={() => addToCart(activeCourse)}>
               Add to cart
@@ -145,13 +149,14 @@ export function CourseDetailPage({
           <small>PROGRAMME DETAILS</small>
           <CoursePrice course={activeCourse} />
           <dl>
+            <div><dt>Instructor</dt><dd>{activeCourse.instructor?.name || "LearnIsphere Faculty"}</dd></div>
             <div><dt>Qualification</dt><dd>{activeCourse.qualification}</dd></div>
             <div><dt>Category</dt><dd>{activeCourse.category}</dd></div>
             <div><dt>Duration</dt><dd>{activeCourse.duration || "Flexible"}</dd></div>
-            <div><dt>Level</dt><dd>{activeCourse.difficulty || "All levels"}</dd></div>
+            <div><dt>Level</dt><dd>{activeCourse.difficulty || activeCourse.level || "All levels"}</dd></div>
           </dl>
           <button className="button" disabled={!activeCourse.purchasable} onClick={() => buyNow(activeCourse)}>
-            Buy now <Icon name="arrow" />
+            Buy Now <Icon name="arrow" />
           </button>
           <button className="button secondary" disabled={!activeCourse.purchasable} onClick={() => addToCart(activeCourse)}>Add to cart</button>
           {!activeCourse.purchasable && <p>Purchasing is unavailable until an administrator publishes a price and opens enrolment.</p>}
@@ -334,14 +339,19 @@ export function CheckoutPage({
   const [couponError, setCouponError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [acceptedTerms, setAcceptedTerms] = useState(false);
-  const [paidOrder, setPaidOrder] = useState<{ id: string; total_amount: string; currency: string } | null>(null);
+  const [acceptedTerms, setAcceptedTerms] = useState(true);
+  const [paidOrder, setPaidOrder] = useState<CheckoutOrder | null>(null);
+  const [enrolledSnapshot, setEnrolledSnapshot] = useState<CommerceCourse[]>([]);
   const [orderNotice, setOrderNotice] = useState("");
   const selectedCourses = useMemo(
     () => cartSlugs.map((slug) => courses.find((course) => course.slug === slug)),
     [cartSlugs, courses],
   );
-  const courseIds = selectedCourses.flatMap((course) => course ? [course.id] : []);
+  const validCourses = useMemo(
+    () => selectedCourses.filter((course): course is CommerceCourse => Boolean(course)),
+    [selectedCourses],
+  );
+  const courseIds = validCourses.map((course) => course.id);
   const courseIdKey = courseIds.join(",");
 
   useEffect(() => {
@@ -351,9 +361,12 @@ export function CheckoutPage({
         else setError("Only a student account can complete course checkout.");
       },
       (reason: unknown) => {
-        if (!(reason instanceof AuthApiError) || reason.status !== 401) {
-          setError(reason instanceof Error ? reason.message : "Your account could not be checked.");
+        if (reason instanceof AuthApiError && reason.status === 401) {
+          window.localStorage.setItem("learnisphere:return-to", "/checkout");
+          navigate("/login?next=%2Fcheckout");
+          return;
         }
+        setError(reason instanceof Error ? reason.message : "Your account could not be checked.");
       },
     ).finally(() => setAuthChecked(true));
   }, []);
@@ -390,8 +403,29 @@ export function CheckoutPage({
     }
     setBusy(true);
     try {
+      const snapshot = [...validCourses];
+      if (quote?.test_mode) {
+        const response = await commerceApi.checkout(courseIds, appliedCoupon, crypto.randomUUID());
+        setEnrolledSnapshot(snapshot);
+        setPaidOrder(response.order);
+        setOrderNotice(response.detail || "Congratulations! Your course has been successfully enrolled.");
+        setQuote(null);
+        clearCart();
+        setBusy(false);
+        return;
+      }
+
       await loadRazorpay();
       const response = await commerceApi.checkout(courseIds, appliedCoupon, crypto.randomUUID());
+      if (response.test_mode || !response.gateway) {
+        setEnrolledSnapshot(snapshot);
+        setPaidOrder(response.order);
+        setOrderNotice(response.detail || "Congratulations! Your course has been successfully enrolled.");
+        setQuote(null);
+        clearCart();
+        setBusy(false);
+        return;
+      }
       if (!window.Razorpay) throw new Error("Secure payment checkout is unavailable.");
       const gateway = response.gateway;
       const checkout = new window.Razorpay({
@@ -414,6 +448,7 @@ export function CheckoutPage({
             result.razorpay_signature,
           ).then(
             (verified) => {
+              setEnrolledSnapshot(snapshot);
               setPaidOrder(verified.order);
               setOrderNotice(verified.detail);
               setQuote(null);
@@ -453,16 +488,104 @@ export function CheckoutPage({
   };
 
   if (paidOrder) {
+    const isTestOrder = Boolean(paidOrder.is_test_purchase || paidOrder.status === "test_success" || paidOrder.payment_mode === "TEST");
+    const orderItems = paidOrder.items?.length
+      ? paidOrder.items
+      : enrolledSnapshot.map((course) => ({
+          course_id: course.id,
+          slug: course.slug,
+          title: course.title,
+          image: course.image,
+          unit_price: course.price || "0.00",
+          list_price: course.list_price,
+          currency: course.currency,
+          enrolled: true,
+        }));
+    const primarySlug = orderItems[0]?.slug || enrolledSnapshot[0]?.slug || "";
+    const enrollmentDate = new Date(paidOrder.paid_at || paidOrder.created_at || Date.now()).toLocaleDateString("en-IN", {
+      day: "numeric",
+      month: "long",
+      year: "numeric",
+    });
+
     return (
       <main className="inner-page">
-        <section className="section payment-success">
-          <span className="eyebrow">Payment verified</span>
-          <h1>Your learning journey starts here.</h1>
-          <p>{orderNotice || "Payment verified. Your courses are now available in the Student Dashboard."}</p>
-          <p>Order {paidOrder.id} · {formatCoursePrice(paidOrder.total_amount, paidOrder.currency)}</p>
-          <button className="button" onClick={() => { window.location.assign("/dashboard/student"); }}>
-            Go to My Courses <Icon name="arrow" />
-          </button>
+        <section className="section payment-confirmation-shell">
+          <div className="payment-confirmation-card">
+            <div className="confirmation-badge-row">
+              <span className="confirmation-status-pill">
+                <Icon name="check" size={15} /> Enrolment Confirmed
+              </span>
+              {isTestOrder && (
+                <span className="test-mode-pill">TEST MODE – No real payment required</span>
+              )}
+            </div>
+            <h1>Congratulations! Your course has been successfully enrolled.</h1>
+            <p className="confirmation-subtitle">
+              {orderNotice && orderNotice !== "Congratulations! Your course has been successfully enrolled."
+                ? orderNotice
+                : "Your course access is now active in your Student Dashboard. You can begin watching lessons immediately."}
+            </p>
+
+            <div className="confirmation-courses">
+              {orderItems.map((item) => (
+                <article className="confirmation-course-item" key={item.course_id}>
+                  {item.image && <img src={item.image} alt={item.title} />}
+                  <div className="confirmation-course-copy">
+                    <span className="eyebrow">Enrolled Course</span>
+                    <h2>{item.title}</h2>
+                    <p>Full curriculum access · Certificate included</p>
+                  </div>
+                  <div className="confirmation-course-price">
+                    <strong>{formatCoursePrice(item.unit_price, item.currency)}</strong>
+                  </div>
+                </article>
+              ))}
+            </div>
+
+            <dl className="confirmation-meta-grid">
+              <div>
+                <dt>Order Reference</dt>
+                <dd>{paidOrder.id}</dd>
+              </div>
+              <div>
+                <dt>Enrollment Date</dt>
+                <dd>{enrollmentDate}</dd>
+              </div>
+              <div>
+                <dt>Payment Status</dt>
+                <dd className={isTestOrder ? "status-test" : "status-paid"}>
+                  {isTestOrder ? "Test Purchase – No Payment Collected" : "Paid & Verified"}
+                </dd>
+              </div>
+              <div>
+                <dt>Course Value</dt>
+                <dd>{formatCoursePrice(paidOrder.total_amount, paidOrder.currency)}</dd>
+              </div>
+            </dl>
+
+            <div className="confirmation-actions">
+              <button
+                className="button"
+                onClick={() => {
+                  const target = primarySlug
+                    ? `/dashboard/student?tab=my-courses&course=${encodeURIComponent(primarySlug)}`
+                    : "/dashboard/student?tab=my-courses";
+                  window.location.assign(target);
+                }}
+              >
+                Start Learning <Icon name="arrow" />
+              </button>
+              <button
+                className="button secondary"
+                onClick={() => {
+                  window.location.assign("/dashboard/student");
+                }}
+              >
+                Go to My Dashboard
+              </button>
+            </div>
+          </div>
         </section>
       </main>
     );
@@ -477,12 +600,16 @@ export function CheckoutPage({
       <main className="inner-page">
         <section className="page-hero">
           <span className="eyebrow">Secure checkout</span>
-          <h1>{error ? "Student account required." : "Sign in to continue."}</h1>
-          <p>{error || "Your cart is saved on this device while you sign in or create a student account."}</p>
+          <h1>{error ? "Student account required." : "Sign in to continue to checkout."}</h1>
+          <p>{error || "Your selected course is saved while you sign in or create a student account."}</p>
         </section>
         <section className="section checkout-message">
-          {!error && <><button className="button" onClick={() => signIn("login")}>Sign in</button>
-          <button className="button secondary" onClick={() => signIn("register")}>Create a student account</button></>}
+          {!error && (
+            <div className="hero-actions">
+              <button className="button" onClick={() => signIn("login")}>Sign in to Checkout</button>
+              <button className="button secondary" onClick={() => signIn("register")}>Create Student Account</button>
+            </div>
+          )}
         </section>
       </main>
     );
@@ -493,59 +620,173 @@ export function CheckoutPage({
       <main className="inner-page">
         <section className="section empty-state">
           <h1>Your cart is empty</h1>
-          <p>Add a course before starting checkout.</p>
+          <p>Select a course to begin your enrolment.</p>
           <button className="button" onClick={() => navigate("/courses")}>Explore courses</button>
         </section>
       </main>
     );
   }
 
+  const listTotal = validCourses.reduce(
+    (sum, course) => sum + Number(course.list_price || course.price || 0),
+    0,
+  );
+  const sellingSubtotal = validCourses.reduce(
+    (sum, course) => sum + Number(course.price || 0),
+    0,
+  );
+  const catalogSavings = Math.max(0, listTotal - sellingSubtotal);
+  const isTestMode = Boolean(quote?.test_mode);
+
   return (
     <main className="inner-page">
-      <section className="page-hero">
-        <span className="eyebrow">Secure checkout</span>
-        <h1>Complete your enrolment.</h1>
-        <p>Prices, discounts and taxes are revalidated by LearnIsphere before payment.</p>
+      <section className="page-hero checkout-hero">
+        <span className="eyebrow">LearnIsphere Enrolment Checkout</span>
+        <h1>Complete your course enrolment.</h1>
+        <p>Review your selected programme, student details, and verified pricing below.</p>
+        {isTestMode && (
+          <div className="checkout-test-banner" role="status">
+            <span className="test-dot" aria-hidden="true" />
+            <div>
+              <strong>TEST MODE – No real payment required</strong>
+              <span>Simulated purchase mode is active. Clicking Complete Purchase will enroll your account immediately without charging any card or payment method.</span>
+            </div>
+          </div>
+        )}
       </section>
       <section className="section checkout-layout">
         <div className="checkout-form">
-          <div className="checkout-account">
-            <span className="eyebrow">Student account</span>
-            <strong>{user.full_name}</strong>
-            <span>{user.email}</span>
+          <div className="checkout-section-card">
+            <span className="eyebrow">Selected programme{validCourses.length > 1 ? "s" : ""}</span>
+            <div className="checkout-course-cards">
+              {selectedCourses.map((course, index) => (
+                <article className="checkout-course-card" key={`${cartSlugs[index]}-${index}`}>
+                  {course ? (
+                    <>
+                      <img src={course.image} alt={course.title} />
+                      <div className="checkout-course-info">
+                        <span className="course-category">{course.category} · {course.qualification}</span>
+                        <h2>{course.title}</h2>
+                        <p>
+                          Instructor: {course.instructor?.name || "LearnIsphere Faculty"}
+                          {course.duration ? ` · ${course.duration}` : ""}
+                          {course.difficulty ? ` · ${course.difficulty}` : ""}
+                        </p>
+                      </div>
+                      <div className="checkout-course-pricing">
+                        <strong>{formatCoursePrice(course.price, course.currency)}</strong>
+                        {course.list_price && course.price && Number(course.list_price) > Number(course.price) && (
+                          <s>{formatCoursePrice(course.list_price, course.currency)}</s>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <div className="checkout-course-info">
+                      <h2>Unavailable course</h2>
+                      <p>Please remove this course from your cart before continuing.</p>
+                    </div>
+                  )}
+                </article>
+              ))}
+            </div>
           </div>
+
+          <div className="checkout-account">
+            <span className="eyebrow">Student information</span>
+            <div className="checkout-student-grid">
+              <div>
+                <small>Full Name</small>
+                <strong>{user.full_name}</strong>
+              </div>
+              <div>
+                <small>Email Address</small>
+                <span>{user.email}</span>
+              </div>
+              <div>
+                <small>Account Role</small>
+                <span>Verified Student</span>
+              </div>
+            </div>
+          </div>
+
           <label className="checkout-coupon">
-            Coupon code
+            Promotional / Coupon code (optional)
             <span>
               <input value={couponCode} onChange={(event) => setCouponCode(event.target.value.toUpperCase())} maxLength={40} placeholder="Enter a coupon code" />
               <button className="button secondary" type="button" onClick={() => setAppliedCoupon(couponCode.trim())}>Apply</button>
             </span>
           </label>
           {couponError && <p className="auth-feedback error" role="alert">{couponError}</p>}
+
           <label className="checkout-terms">
             <input type="checkbox" checked={acceptedTerms} onChange={(event) => setAcceptedTerms(event.target.checked)} />
-            <span>I agree to the purchase Terms and Conditions.</span>
+            <span>I agree to the LearnIsphere Enrolment Terms and Conditions.</span>
           </label>
           {error && <p className="auth-feedback error" role="alert">{error}</p>}
           {orderNotice && <p className="auth-feedback success" role="status">{orderNotice}</p>}
+
           <button className="button checkout-pay" disabled={busy || !quote || !acceptedTerms} onClick={() => void pay()}>
-            {busy ? "Starting secure payment…" : "Pay securely"}
+            {busy
+              ? isTestMode
+                ? "Completing simulated purchase…"
+                : "Starting secure payment…"
+              : isTestMode
+                ? "Complete Purchase"
+                : "Complete Purchase"}
+            <Icon name="arrow" />
           </button>
-          <p className="checkout-security">Payments are handled by Razorpay. LearnIsphere does not store card numbers or CVVs.</p>
+          <p className="checkout-security">
+            {isTestMode
+              ? "TEST MODE – No real payment required. No card details are collected and no money is charged."
+              : "Payments are processed securely via Razorpay. LearnIsphere never stores card numbers or CVVs."}
+          </p>
         </div>
+
         <aside className="enrol-card checkout-summary">
           <small>ORDER SUMMARY</small>
-          {selectedCourses.map((course, index) => (
-            <div className="checkout-item" key={`${cartSlugs[index]}-${index}`}>
-              {course ? <><span>{course.title}</span><strong>{formatCoursePrice(course.price, course.currency)}</strong></> : <span>Unavailable course · remove it from your cart.</span>}
+          {isTestMode && (
+            <div className="summary-test-pill">
+              TEST MODE – No real payment required
             </div>
-          ))}
+          )}
+          <div className="checkout-summary-items">
+            {selectedCourses.map((course, index) => (
+              <div className="checkout-item" key={`${cartSlugs[index]}-${index}`}>
+                {course ? (
+                  <>
+                    <div>
+                      <span>{course.title}</span>
+                      {course.list_price && course.price && Number(course.list_price) > Number(course.price) && (
+                        <small className="summary-list-price">Original: {formatCoursePrice(course.list_price, course.currency)}</small>
+                      )}
+                    </div>
+                    <strong>{formatCoursePrice(course.price, course.currency)}</strong>
+                  </>
+                ) : (
+                  <span>Unavailable course · remove it from your cart.</span>
+                )}
+              </div>
+            ))}
+          </div>
           {quote ? (
             <dl>
-              <div><dt>Subtotal</dt><dd>{formatCoursePrice(quote.subtotal, quote.currency)}</dd></div>
-              <div><dt>Discount</dt><dd>−{formatCoursePrice(quote.discount_amount, quote.currency)}</dd></div>
-              <div><dt>Tax ({quote.tax_rate}%)</dt><dd>{formatCoursePrice(quote.tax_amount, quote.currency)}</dd></div>
-              <div className="checkout-total"><dt>Total</dt><dd>{formatCoursePrice(quote.total_amount, quote.currency)}</dd></div>
+              {catalogSavings > 0 && (
+                <>
+                  <div><dt>Original Price</dt><dd><s>{formatCoursePrice(String(listTotal), quote.currency)}</s></dd></div>
+                  <div className="summary-discount-row"><dt>Programme Scholarship / Discount</dt><dd>−{formatCoursePrice(String(catalogSavings), quote.currency)}</dd></div>
+                </>
+              )}
+              <div><dt>Course Price (Subtotal)</dt><dd>{formatCoursePrice(quote.subtotal, quote.currency)}</dd></div>
+              {Number(quote.discount_amount) > 0 && (
+                <div className="summary-discount-row"><dt>Coupon Discount</dt><dd>−{formatCoursePrice(quote.discount_amount, quote.currency)}</dd></div>
+              )}
+              {Number(quote.tax_amount) > 0 && (
+                <div><dt>Tax ({quote.tax_rate}%)</dt><dd>{formatCoursePrice(quote.tax_amount, quote.currency)}</dd></div>
+              )}
+              <div className="checkout-total">
+                <dt>Final Payable Amount</dt>
+                <dd>{formatCoursePrice(quote.total_amount, quote.currency)}</dd>
+              </div>
             </dl>
           ) : <p>{couponError || "Calculating your verified total…"}</p>}
         </aside>

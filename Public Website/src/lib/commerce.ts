@@ -52,13 +52,25 @@ export type CommerceCourse = {
 
 export type CheckoutQuote = {
   currency: string;
-  items: { course_id: number; title: string; unit_price: string; currency: string }[];
+  items: {
+    course_id: number;
+    slug?: string;
+    title: string;
+    image?: string;
+    duration?: string;
+    qualification?: string;
+    instructor_name?: string;
+    unit_price: string;
+    list_price?: string | null;
+    currency: string;
+  }[];
   subtotal: string;
   discount_amount: string;
   tax_rate: string;
   tax_amount: string;
   total_amount: string;
   coupon_code: string;
+  test_mode?: boolean;
 };
 
 type ApiErrorBody = { detail?: string };
@@ -102,11 +114,26 @@ async function request<T>(path: string, init: RequestInit = {}) {
 export type CheckoutOrder = {
   id: string;
   status: string;
+  is_test_purchase?: boolean;
+  payment_mode?: "TEST" | "LIVE";
+  enrollment_status?: string;
   currency: string;
   subtotal: string;
   discount_amount: string;
   tax_amount: string;
   total_amount: string;
+  created_at?: string;
+  paid_at?: string | null;
+  items?: {
+    course_id: number;
+    slug: string;
+    title: string;
+    image: string;
+    unit_price: string;
+    list_price: string | null;
+    currency: string;
+    enrolled?: boolean;
+  }[];
 };
 
 export const commerceApi = {
@@ -125,8 +152,10 @@ export const commerceApi = {
     }),
   checkout: (courseIds: number[], couponCode: string, idempotencyKey: string) =>
     request<{
+      test_mode?: boolean;
+      detail?: string;
       order: CheckoutOrder;
-      gateway: { key_id: string; order_id: string; amount: number; currency: string };
+      gateway?: { key_id: string; order_id: string; amount: number; currency: string };
     }>("checkout/", {
       method: "POST",
       headers: { "Idempotency-Key": idempotencyKey },

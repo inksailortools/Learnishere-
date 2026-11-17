@@ -1,6 +1,13 @@
 "use client";
 
 import { FormEvent, useEffect, useState } from "react";
+import {
+  MuxLessonUploader,
+  MuxStatusBadge,
+  S3LessonDocumentUploader,
+  type MuxVideoRecord,
+  type S3DocumentRecord,
+} from "./mux-video-manager";
 
 export type CommerceSection = "Courses" | "Coupons & Discounts" | "Payments & Revenue" | "Enrolments";
 export function isCommerceSection(value: string): value is CommerceSection {
@@ -44,17 +51,29 @@ type LessonRecord = {
   preview_content: string;
   preview_resource_url: string;
   protected_resource_url: string;
+  mux_video_id?: string | null;
+  mux_video?: MuxVideoRecord | null;
+  documents?: S3DocumentRecord[];
 };
 type LessonDraft = Omit<LessonRecord, "id">;
 type CommerceOrder = {
   id: string;
   status: string;
+  is_test_purchase?: boolean;
+  payment_mode?: "TEST" | "LIVE";
+  enrollment_status?: string;
   currency: string;
   total_amount: string;
   refunded_amount: string;
   created_at: string;
   student: { email: string; full_name: string };
-  items: { title: string; unit_price: string }[];
+  items: { title: string; unit_price: string; list_price?: string | null; enrolled?: boolean }[];
+};
+type OrdersSummary = {
+  real_revenue_total: string;
+  real_orders_count: number;
+  test_orders_count: number;
+  test_mode_enabled: boolean;
 };
 type CouponRecord = {
   id: number;
@@ -127,6 +146,7 @@ function Status({ children }: { children: string }) {
 export default function CommerceManager({ section }: { section: CommerceSection }) {
   const [courses, setCourses] = useState<CourseRecord[]>([]);
   const [orders, setOrders] = useState<CommerceOrder[]>([]);
+  const [ordersSummary, setOrdersSummary] = useState<OrdersSummary | null>(null);
   const [coupons, setCoupons] = useState<CouponRecord[]>([]);
   const [enrollments, setEnrollments] = useState<EnrollmentRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -151,13 +171,15 @@ export default function CommerceManager({ section }: { section: CommerceSection 
         : section === "Coupons & Discounts"
           ? api<{ results: CouponRecord[] }>("admin/coupons/")
           : section === "Payments & Revenue"
-            ? api<{ results: CommerceOrder[] }>("admin/orders/")
+            ? api<{ results: CommerceOrder[]; summary?: OrdersSummary }>("admin/orders/")
             : api<{ results: EnrollmentRecord[] }>("admin/enrollments/");
     request.then((data) => {
       if (section === "Courses") setCourses(data.results as CourseRecord[]);
       else if (section === "Coupons & Discounts") setCoupons(data.results as CouponRecord[]);
-      else if (section === "Payments & Revenue") setOrders(data.results as CommerceOrder[]);
-      else setEnrollments(data.results as EnrollmentRecord[]);
+      else if (section === "Payments & Revenue") {
+        setOrders(data.results as CommerceOrder[]);
+        if ("summary" in data && data.summary) setOrdersSummary(data.summary);
+      } else setEnrollments(data.results as EnrollmentRecord[]);
     }).catch((reason: unknown) => {
       setError(reason instanceof Error ? reason.message : "The commerce data could not be loaded.");
     }).finally(() => setLoading(false));
@@ -440,7 +462,10 @@ export default function CommerceManager({ section }: { section: CommerceSection 
                         {module.lessons.map((lesson) => (
                           <div className="mt-2 border-t border-white/[.06] pt-2" key={lesson.id}>
                             <div className="flex flex-wrap items-center justify-between gap-2 text-[10px]">
-                              <span>{lesson.title} · {lesson.type} {lesson.duration && `· ${lesson.duration}`}</span>
+                              <span className="flex items-center gap-2">
+                                {lesson.title} · {lesson.type} {lesson.duration && `· ${lesson.duration}`}
+                                {lesson.type === "video" && <MuxStatusBadge status={lesson.mux_video?.status} />}
+                              </span>
                               <span className="text-white/45">{lesson.published ? "Published" : "Draft"} {lesson.is_preview ? "· Preview" : ""}</span>
                               <button className={secondaryButtonClass} onClick={() => {
                                 setLessonDrafts((items) => ({ ...items, [lesson.id]: {
@@ -465,6 +490,64 @@ export default function CommerceManager({ section }: { section: CommerceSection 
                                 </select>
                                 <input className={fieldClass} placeholder="Duration (optional)" value={lessonDrafts[lesson.id]?.duration || ""} onChange={(event) => setLessonDrafts((items) => ({ ...items, [lesson.id]: { ...lessonDrafts[lesson.id], duration: event.target.value } }))} />
                                 <input className={fieldClass} placeholder="Protected resource URL (not shown publicly)" value={lessonDrafts[lesson.id]?.protected_resource_url || ""} onChange={(event) => setLessonDrafts((items) => ({ ...items, [lesson.id]: { ...lessonDrafts[lesson.id], protected_resource_url: event.target.value } }))} />
+                                <div className="sm:col-span-2 space-y-2">
+                                  {(lessonDrafts[lesson.id]?.type || lesson.type) === "video" && (
+                                    <MuxLessonUploader
+                                      courseId={course.id}
+                                      lessonId={lesson.id}
+                                      initialVideo={lesson.mux_video ?? null}
+                                      onVideoChanged={(updatedVideo) => {
+                                        setCourses((items) =>
+                                          items.map((c) =>
+                                            c.id !== course.id
+                                              ? c
+                                              : {
+                                                  ...c,
+                                                  modules: c.modules.map((m) =>
+                                                    m.id !== module.id
+                                                      ? m
+                                                      : {
+                                                          ...m,
+                                                          lessons: m.lessons.map((l) =>
+                                                            l.id === lesson.id
+                                                              ? { ...l, mux_video: updatedVideo, mux_video_id: updatedVideo?.id ?? null }
+                                                              : l,
+                                                          ),
+                                                        },
+                                                  ),
+                                                },
+                                          ),
+                                        );
+                                      }}
+                                    />
+                                  )}
+                                  <S3LessonDocumentUploader
+                                    courseId={course.id}
+                                    lessonId={lesson.id}
+                                    documents={lesson.documents || []}
+                                    onDocumentsChanged={(updatedDocs) => {
+                                      setCourses((items) =>
+                                        items.map((c) =>
+                                          c.id !== course.id
+                                            ? c
+                                            : {
+                                                ...c,
+                                                modules: c.modules.map((m) =>
+                                                  m.id !== module.id
+                                                    ? m
+                                                    : {
+                                                        ...m,
+                                                        lessons: m.lessons.map((l) =>
+                                                          l.id === lesson.id ? { ...l, documents: updatedDocs } : l,
+                                                        ),
+                                                      },
+                                                ),
+                                              },
+                                        ),
+                                      );
+                                    }}
+                                  />
+                                </div>
                                 <textarea className={`${fieldClass} sm:col-span-2`} rows={2} placeholder="Lesson description" value={lessonDrafts[lesson.id]?.description || ""} onChange={(event) => setLessonDrafts((items) => ({ ...items, [lesson.id]: { ...lessonDrafts[lesson.id], description: event.target.value } }))} />
                                 <label className="flex items-center gap-2 text-[10px] text-white/60"><input type="checkbox" checked={lessonDrafts[lesson.id]?.is_preview || false} onChange={(event) => setLessonDrafts((items) => ({ ...items, [lesson.id]: { ...lessonDrafts[lesson.id], is_preview: event.target.checked } }))} />Public preview</label>
                                 <label className="flex items-center gap-2 text-[10px] text-white/60"><input type="checkbox" checked={lessonDrafts[lesson.id]?.published || false} onChange={(event) => setLessonDrafts((items) => ({ ...items, [lesson.id]: { ...lessonDrafts[lesson.id], published: event.target.checked } }))} />Published lesson</label>
@@ -533,25 +616,120 @@ export default function CommerceManager({ section }: { section: CommerceSection 
       )}
 
       {section === "Payments & Revenue" && !loading && (
-        <div className="space-y-3">
-          {orders.map((order) => (
-            <article className={cardClass} key={order.id}>
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div><h3 className="font-bold">{order.student.full_name} <span className="font-normal text-white/45">· {order.student.email}</span></h3><p className="mt-1 text-[10px] text-white/40">{order.id} · {new Date(order.created_at).toLocaleString()}</p></div>
-                <Status>{order.status}</Status>
+        <div className="space-y-4">
+          {ordersSummary && (
+            <div className="grid gap-3 sm:grid-cols-3">
+              <div className={cardClass}>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-white/45">
+                  Verified Real Revenue (Excludes Test Mode)
+                </p>
+                <p className="mt-2 text-2xl font-extrabold text-emerald-300">
+                  INR {ordersSummary.real_revenue_total}
+                </p>
+                <p className="mt-1 text-[10px] text-white/40">
+                  {ordersSummary.real_orders_count} live paid order{ordersSummary.real_orders_count === 1 ? "" : "s"}
+                </p>
               </div>
-              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-white/[.08] pt-3">
-                <div><p className="text-xs font-bold">{order.items.map((item) => item.title).join(", ")}</p><p className="mt-1 text-[10px] text-white/45">Refunded {order.currency} {order.refunded_amount}</p></div>
-                <strong className="text-sm">{order.currency} {order.total_amount}</strong>
+              <div className={cardClass}>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-white/45">
+                  Simulated Test Purchases
+                </p>
+                <p className="mt-2 text-2xl font-extrabold text-amber-300">
+                  {ordersSummary.test_orders_count}
+                </p>
+                <p className="mt-1 text-[10px] text-white/40">
+                  Excluded from real revenue reports
+                </p>
               </div>
-              {(order.status === "paid" || order.status === "partially_refunded") && (
-                <div className="mt-3 flex flex-wrap gap-2">
-                  <input className={`${fieldClass} max-w-48`} type="number" min="0.01" step="0.01" placeholder="Refund amount (blank = remaining)" value={refundAmounts[order.id] || ""} onChange={(event) => setRefundAmounts((current) => ({ ...current, [order.id]: event.target.value }))} />
-                  <button className={secondaryButtonClass} disabled={savingId === order.id} onClick={() => void refund(order)}>{savingId === order.id ? "Requesting…" : "Issue refund"}</button>
+              <div className={cardClass}>
+                <p className="text-[10px] font-bold uppercase tracking-wider text-white/45">
+                  Gateway Checkout Mode
+                </p>
+                <p className="mt-2 text-lg font-extrabold text-[#c8b0f3]">
+                  {ordersSummary.test_mode_enabled ? "TEST MODE ACTIVE" : "LIVE GATEWAY"}
+                </p>
+                <p className="mt-1 text-[10px] text-white/40">
+                  Controlled via backend PAYMENT_TEST_MODE
+                </p>
+              </div>
+            </div>
+          )}
+          {orders.map((order) => {
+            const isTest = Boolean(order.is_test_purchase || order.payment_mode === "TEST" || order.status === "test_success");
+            const paymentMode = order.payment_mode || (isTest ? "TEST" : "LIVE");
+            const enrollmentStatus = order.enrollment_status || (order.status === "paid" || order.status === "test_success" ? "Active" : "Pending");
+            return (
+              <article className={cardClass} key={order.id}>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="font-bold">{order.student.full_name}</h3>
+                      <span className="text-xs text-white/50">· {order.student.email}</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-white/45">
+                      Ref: <b className="text-white/75">{order.id}</b> ·{" "}
+                      {new Date(order.created_at).toLocaleString()}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`rounded-full border px-2.5 py-1 text-[10px] font-bold ${
+                        paymentMode === "TEST"
+                          ? "border-amber-400/35 bg-amber-400/10 text-amber-300"
+                          : "border-emerald-400/35 bg-emerald-400/10 text-emerald-300"
+                      }`}
+                    >
+                      Payment mode: {paymentMode}
+                    </span>
+                    <span className="rounded-full border border-[#aa89ed]/35 bg-[#aa89ed]/15 px-2.5 py-1 text-[10px] font-bold text-[#c8b0f3]">
+                      Enrollment: {enrollmentStatus}
+                    </span>
+                    <Status>{order.status}</Status>
+                  </div>
                 </div>
-              )}
-            </article>
-          ))}
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-white/[.08] pt-3">
+                  <div>
+                    <p className="text-xs font-bold">
+                      Course purchased: {order.items.map((item) => item.title).join(", ")}
+                    </p>
+                    <p className="mt-1 text-[10px] text-white/45">
+                      {isTest
+                        ? "Test Purchase – No Payment Collected (Original price shown)"
+                        : `Refunded ${order.currency} ${order.refunded_amount}`}
+                    </p>
+                  </div>
+                  <div className="text-right">
+                    <span className="block text-[10px] uppercase text-white/40">Original Course Price</span>
+                    <strong className="text-sm">
+                      {order.currency} {order.total_amount}
+                    </strong>
+                  </div>
+                </div>
+                {!isTest && (order.status === "paid" || order.status === "partially_refunded") && (
+                  <div className="mt-3 flex flex-wrap gap-2">
+                    <input
+                      className={`${fieldClass} max-w-48`}
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      placeholder="Refund amount (blank = remaining)"
+                      value={refundAmounts[order.id] || ""}
+                      onChange={(event) =>
+                        setRefundAmounts((current) => ({ ...current, [order.id]: event.target.value }))
+                      }
+                    />
+                    <button
+                      className={secondaryButtonClass}
+                      disabled={savingId === order.id}
+                      onClick={() => void refund(order)}
+                    >
+                      {savingId === order.id ? "Requesting…" : "Issue refund"}
+                    </button>
+                  </div>
+                )}
+              </article>
+            );
+          })}
           {!orders.length && <div className={cardClass}><p className="text-sm text-white/45">No orders yet.</p></div>}
         </div>
       )}

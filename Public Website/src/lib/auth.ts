@@ -9,6 +9,7 @@ type AuthResponse = {
   user?: AuthUser;
   detail?: string;
   csrfToken?: string;
+  auto_verified?: boolean;
 };
 
 export class AuthApiError extends Error {

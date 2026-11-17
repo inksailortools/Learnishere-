@@ -2563,6 +2563,261 @@ footer {
   color: var(--muted);
 }
 
+.course-hero-price {
+  margin: 18px 0 6px;
+}
+.course-hero-price .course-pricing strong {
+  font-size: 28px;
+}
+
+.checkout-test-banner {
+  margin: 22px auto 0;
+  max-width: 760px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 14px 18px;
+  border-radius: 14px;
+  border: 1px solid rgba(245, 184, 65, 0.38);
+  background: linear-gradient(135deg, rgba(245, 184, 65, 0.12), rgba(120, 127, 218, 0.1));
+  text-align: left;
+}
+.checkout-test-banner .test-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: #f5b841;
+  box-shadow: 0 0 12px rgba(245, 184, 65, 0.8);
+}
+.checkout-test-banner strong {
+  display: block;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  color: #f8d486;
+  margin-bottom: 3px;
+}
+.checkout-test-banner span {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.checkout-section-card {
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 20px;
+  background: var(--bg);
+}
+.checkout-course-cards {
+  display: grid;
+  gap: 14px;
+  margin-top: 12px;
+}
+.checkout-course-card {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr) auto;
+  gap: 16px;
+  align-items: center;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.checkout-course-card img {
+  width: 92px;
+  height: 68px;
+  border-radius: 9px;
+  object-fit: cover;
+}
+.checkout-course-info h2 {
+  font-size: 16px;
+  margin: 5px 0 4px;
+}
+.checkout-course-info p {
+  font-size: 12px;
+  color: var(--muted);
+}
+.checkout-course-pricing {
+  text-align: right;
+}
+.checkout-course-pricing strong {
+  display: block;
+  font-size: 17px;
+}
+.checkout-course-pricing s {
+  font-size: 12px;
+  color: var(--subtle);
+}
+
+.checkout-student-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 14px;
+  margin-top: 10px;
+}
+.checkout-student-grid small {
+  display: block;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--subtle);
+  margin-bottom: 4px;
+}
+.checkout-student-grid strong,
+.checkout-student-grid span {
+  font-size: 13px;
+  color: var(--text);
+}
+
+.summary-test-pill {
+  margin: 12px 0 4px;
+  padding: 8px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(245, 184, 65, 0.35);
+  background: rgba(245, 184, 65, 0.1);
+  color: #f8d486;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-align: center;
+}
+.summary-list-price {
+  display: block;
+  color: var(--subtle);
+  font-size: 11px;
+  margin-top: 3px;
+}
+.summary-discount-row dd {
+  color: #7ee2b8;
+}
+
+.payment-confirmation-shell {
+  max-width: 860px;
+  margin-inline: auto;
+}
+.payment-confirmation-card {
+  border: 1px solid var(--line-strong);
+  border-radius: 22px;
+  padding: clamp(26px, 4vw, 44px);
+  background:
+    radial-gradient(circle at 85% 0%, rgba(170, 137, 237, 0.16), transparent 45%),
+    var(--surface-2);
+  box-shadow: var(--shadow);
+}
+.confirmation-badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin-bottom: 18px;
+}
+.confirmation-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(46, 204, 113, 0.14);
+  border: 1px solid rgba(46, 204, 113, 0.35);
+  color: #8ef0b8;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+.test-mode-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 13px;
+  border-radius: 999px;
+  background: rgba(245, 184, 65, 0.13);
+  border: 1px solid rgba(245, 184, 65, 0.36);
+  color: #f8d486;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+}
+.payment-confirmation-card h1 {
+  font-size: clamp(26px, 3.6vw, 38px);
+  line-height: 1.18;
+  letter-spacing: -0.03em;
+  margin: 0 0 10px;
+}
+.confirmation-subtitle {
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.65;
+  margin-bottom: 26px;
+}
+.confirmation-courses {
+  display: grid;
+  gap: 12px;
+  margin-bottom: 24px;
+}
+.confirmation-course-item {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr) auto;
+  gap: 16px;
+  align-items: center;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+.confirmation-course-item img {
+  width: 104px;
+  height: 72px;
+  border-radius: 10px;
+  object-fit: cover;
+}
+.confirmation-course-copy h2 {
+  font-size: 17px;
+  margin: 4px 0;
+}
+.confirmation-course-copy p {
+  font-size: 12px;
+  color: var(--muted);
+}
+.confirmation-course-price strong {
+  font-size: 16px;
+}
+.confirmation-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+  gap: 14px;
+  padding: 18px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  margin-bottom: 28px;
+}
+.confirmation-meta-grid dt {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+  color: var(--subtle);
+  margin-bottom: 5px;
+}
+.confirmation-meta-grid dd {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+.confirmation-meta-grid dd.status-test {
+  color: #f8d486;
+}
+.confirmation-meta-grid dd.status-paid {
+  color: #8ef0b8;
+}
+.confirmation-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
 @media (max-width: 860px) {
   .cart-layout,
   .checkout-layout {

@@ -117,6 +117,68 @@ class CourseModule(models.Model):
         return f"{self.course}: {self.title}"
 
 
+class MuxVideoAsset(models.Model):
+    class Status(models.TextChoices):
+        WAITING_FOR_UPLOAD = "waiting_for_upload", "Waiting for upload"
+        UPLOADING = "uploading", "Uploading"
+        PROCESSING = "processing", "Processing"
+        READY = "ready", "Ready"
+        ERRORED = "errored", "Errored"
+        CANCELLED = "cancelled", "Cancelled"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    course = models.ForeignKey(
+        Course,
+        related_name="mux_videos",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="uploaded_mux_videos",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    upload_id = models.CharField(max_length=120, unique=True, null=True, blank=True)
+    asset_id = models.CharField(max_length=120, unique=True, null=True, blank=True)
+    playback_id = models.CharField(max_length=120, blank=True)
+    playback_policy = models.CharField(max_length=20, default="signed")
+    status = models.CharField(
+        max_length=32,
+        choices=Status.choices,
+        default=Status.WAITING_FOR_UPLOAD,
+    )
+    filename = models.CharField(max_length=255, blank=True)
+    file_size = models.BigIntegerField(null=True, blank=True)
+    content_type = models.CharField(max_length=100, blank=True)
+    duration_seconds = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    aspect_ratio = models.CharField(max_length=32, blank=True)
+    max_width = models.PositiveIntegerField(null=True, blank=True)
+    max_height = models.PositiveIntegerField(null=True, blank=True)
+    thumbnail_time = models.DecimalField(max_digits=8, decimal_places=2, null=True, blank=True)
+    error_message = models.TextField(blank=True)
+    passthrough = models.CharField(max_length=255, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    ready_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+    def __str__(self):
+        return f"{self.filename or self.asset_id or self.upload_id} ({self.status})"
+
+    @property
+    def is_ready(self):
+        return (
+            self.status == self.Status.READY
+            and bool(self.asset_id)
+            and bool(self.playback_id)
+        )
+
+
 class CourseLesson(models.Model):
     class CompletionRule(models.TextChoices):
         VIEW = "view", "View lesson"
@@ -144,6 +206,13 @@ class CourseLesson(models.Model):
     preview_content = models.TextField(blank=True)
     preview_resource_url = models.URLField(max_length=1000, blank=True)
     protected_resource_url = models.URLField(max_length=1000, blank=True)
+    mux_video = models.ForeignKey(
+        MuxVideoAsset,
+        null=True,
+        blank=True,
+        related_name="lessons",
+        on_delete=models.SET_NULL,
+    )
 
     class Meta:
         ordering = ("position", "id")
@@ -153,6 +222,55 @@ class CourseLesson(models.Model):
 
     def __str__(self):
         return f"{self.module}: {self.title}"
+
+
+class CourseResourceDocument(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending upload"
+        UPLOADED = "uploaded", "Uploaded"
+        FAILED = "failed", "Failed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    course = models.ForeignKey(
+        Course,
+        null=True,
+        blank=True,
+        related_name="documents",
+        on_delete=models.CASCADE,
+    )
+    lesson = models.ForeignKey(
+        CourseLesson,
+        null=True,
+        blank=True,
+        related_name="documents",
+        on_delete=models.SET_NULL,
+    )
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="uploaded_documents",
+        on_delete=models.SET_NULL,
+    )
+    title = models.CharField(max_length=200)
+    filename = models.CharField(max_length=255)
+    s3_key = models.CharField(max_length=500, unique=True)
+    content_type = models.CharField(max_length=100, default="application/pdf")
+    file_size = models.BigIntegerField()
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.PENDING,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    uploaded_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+    def __str__(self):
+        return f"{self.title} ({self.filename})"
+
 
 
 class Coupon(models.Model):
@@ -192,6 +310,7 @@ class Order(models.Model):
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
         PAID = "paid", "Paid"
+        TEST_SUCCESS = "test_success", "Test purchase (no payment collected)"
         FAILED = "failed", "Failed"
         CANCELLED = "cancelled", "Cancelled"
         REFUNDED = "refunded", "Refunded"
@@ -202,6 +321,7 @@ class Order(models.Model):
     checkout_key = models.UUIDField(null=True, blank=True)
     request_fingerprint = models.CharField(max_length=64, blank=True)
     status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING)
+    is_test_purchase = models.BooleanField(default=False)
     currency = models.CharField(max_length=3)
     subtotal = models.DecimalField(max_digits=12, decimal_places=2)
     discount_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
@@ -248,6 +368,7 @@ class Payment(models.Model):
         CREATED = "created", "Created"
         AUTHORIZED = "authorized", "Authorized"
         CAPTURED = "captured", "Captured"
+        TEST_SUCCESS = "test_success", "Test success"
         FAILED = "failed", "Failed"
         REFUNDED = "refunded", "Refunded"
 
@@ -269,7 +390,7 @@ class Payment(models.Model):
 class Enrollment(models.Model):
     student = models.ForeignKey(settings.AUTH_USER_MODEL, related_name="enrollments", on_delete=models.PROTECT)
     course = models.ForeignKey(Course, related_name="enrollments", on_delete=models.PROTECT)
-    order_item = models.OneToOneField(OrderItem, related_name="enrollment", on_delete=models.PROTECT)
+    order_item = models.OneToOneField(OrderItem, null=True, blank=True, related_name="enrollment", on_delete=models.PROTECT)
     enrolled_at = models.DateTimeField(auto_now_add=True)
     active = models.BooleanField(default=True)
 
@@ -281,6 +402,78 @@ class Enrollment(models.Model):
 
     def __str__(self):
         return f"{self.student.email} · {self.course.title}"
+
+
+class LessonProgress(models.Model):
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="lesson_progress",
+        on_delete=models.CASCADE,
+    )
+    enrollment = models.ForeignKey(
+        Enrollment,
+        related_name="lesson_progress",
+        on_delete=models.CASCADE,
+    )
+    lesson = models.ForeignKey(
+        CourseLesson,
+        related_name="student_progress",
+        on_delete=models.CASCADE,
+    )
+    last_watched_position = models.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        default=Decimal("0.00"),
+    )
+    total_watch_time = models.PositiveIntegerField(default=0)
+    completion_percentage = models.PositiveSmallIntegerField(default=0)
+    completed = models.BooleanField(default=False)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    last_watched_at = models.DateTimeField(auto_now=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-last_watched_at",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=("student", "lesson"),
+                name="unique_student_lesson_progress",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.student.email} · {self.lesson.title} ({self.completion_percentage}%)"
+
+
+class VideoAuditLog(models.Model):
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="video_audit_logs",
+        on_delete=models.SET_NULL,
+    )
+    action = models.CharField(max_length=80)
+    mux_video = models.ForeignKey(
+        MuxVideoAsset,
+        null=True,
+        blank=True,
+        related_name="audit_logs",
+        on_delete=models.SET_NULL,
+    )
+    lesson = models.ForeignKey(
+        CourseLesson,
+        null=True,
+        blank=True,
+        related_name="video_audit_logs",
+        on_delete=models.SET_NULL,
+    )
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
 
 
 class Refund(models.Model):
@@ -302,3 +495,28 @@ class WebhookEvent(models.Model):
     event_id = models.CharField(max_length=255, unique=True)
     event_type = models.CharField(max_length=100)
     processed_at = models.DateTimeField(auto_now_add=True)
+
+
+class StudentDailyActivity(models.Model):
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="daily_activities",
+        on_delete=models.CASCADE,
+    )
+    date = models.DateField(default=timezone.localdate)
+    watch_time_seconds = models.PositiveIntegerField(default=0)
+    lessons_completed = models.PositiveIntegerField(default=0)
+    last_active_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-date",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=("student", "date"),
+                name="unique_student_daily_activity",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.student.email} · {self.date} ({self.watch_time_seconds}s, {self.lessons_completed} lessons)"
+

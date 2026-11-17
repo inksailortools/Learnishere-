@@ -132,6 +132,7 @@ def register(request):
         validate_password(password, candidate)
     except ValidationError as exc:
         return error(" ".join(exc.messages))
+    test_mode = bool(getattr(settings, "PAYMENT_TEST_MODE", False))
     try:
         with transaction.atomic():
             user = User.objects.create_user(
@@ -139,6 +140,7 @@ def register(request):
                 password=password,
                 full_name=full_name,
                 role=User.Role.STUDENT,
+                is_email_verified=test_mode,
                 terms_accepted_at=timezone.now(),
             )
     except IntegrityError:
@@ -147,7 +149,18 @@ def register(request):
         send_verification(user)
     except (OSError, smtplib.SMTPException):
         logger.exception("Could not send account verification email.")
-        return error("We could not send a verification email. Please try again later.", 503)
+        if not test_mode:
+            return error("We could not send a verification email. Please try again later.", 503)
+    if test_mode:
+        login(request, user)
+        return JsonResponse(
+            {
+                "detail": "Account created. Redirecting to continue your learning journey.",
+                "user": public_user(user),
+                "auto_verified": True,
+            },
+            status=201,
+        )
     return JsonResponse({"detail": "Check your email to verify your account."}, status=201)
 
 

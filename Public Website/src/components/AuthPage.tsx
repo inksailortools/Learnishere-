@@ -156,6 +156,10 @@ export function AuthPage({
           throw new Error("Use a password with at least 12 characters.");
         }
         const result = await authApi.register(fullName, email, password);
+        if (result.auto_verified || result.user) {
+          window.location.assign(postLoginDestination());
+          return;
+        }
         setMessage(result.detail || "Check your email to verify your account.");
       } else if (page === "reset-password") {
         if (password !== confirmPassword) throw new Error("Passwords do not match.");
@@ -332,9 +336,15 @@ export function AuthPage({
 
         {page !== "verify-email" && <p className="auth-switch">
           {page === "login" ? (
-            <>New to LearnIsphere? <button onClick={() => navigate("/register")}>Create an account</button></>
+            <>New to LearnIsphere? <button onClick={() => {
+              const next = new URLSearchParams(window.location.search).get("next");
+              navigate(next ? `/register?next=${encodeURIComponent(next)}` : "/register");
+            }}>Create an account</button></>
           ) : page === "register" ? (
-            <>Already have an account? <button onClick={() => navigate("/login")}>Sign in</button></>
+            <>Already have an account? <button onClick={() => {
+              const next = new URLSearchParams(window.location.search).get("next");
+              navigate(next ? `/login?next=${encodeURIComponent(next)}` : "/login");
+            }}>Sign in</button></>
           ) : (
             <>Remembered your password? <button onClick={() => navigate("/login")}>Back to sign in</button></>
           )}

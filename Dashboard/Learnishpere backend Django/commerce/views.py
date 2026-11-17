@@ -4,31 +4,38 @@ import logging
 import mimetypes
 import re
 import uuid
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import wraps
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
-from django.db.models import Sum
+from django.db.models import Q, Sum
 from django.http import FileResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from . import payments
+from . import mux, payments, s3
 from .models import (
     Course,
     CourseLesson,
     CourseModule,
+    CourseResourceDocument,
     Coupon,
     Enrollment,
+    LessonProgress,
+    MuxVideoAsset,
     Order,
     OrderItem,
     Payment,
     Refund,
+    StudentDailyActivity,
+    VideoAuditLog,
     WebhookEvent,
 )
 
@@ -73,6 +80,129 @@ def super_admin(view):
         return view(request, *args, **kwargs)
 
     return wrapped
+
+
+def rate_limited_api(limit=60, period=300):
+    def decorate(view):
+        @wraps(view)
+        def wrapped(request, *args, **kwargs):
+            client_ip = request.META.get("HTTP_X_REAL_IP") or request.META.get("REMOTE_ADDR", "")
+            user_id = getattr(request.user, "pk", None) or "anon"
+            key = hashlib.sha256(f"{client_ip}:{user_id}:{view.__name__}".encode()).hexdigest()
+            cache_key = f"commerce-rate:{key}"
+            if cache.add(cache_key, 1, period):
+                count = 1
+            else:
+                try:
+                    count = cache.incr(cache_key)
+                except ValueError:
+                    cache.add(cache_key, 1, period)
+                    count = 1
+            if count > limit:
+                return error("Too many requests. Please wait and try again.", 429)
+            return view(request, *args, **kwargs)
+
+        return wrapped
+
+    return decorate
+
+
+def log_video_audit(actor, action, *, mux_video=None, lesson=None, details=None):
+    try:
+        VideoAuditLog.objects.create(
+            actor=actor if getattr(actor, "is_authenticated", False) else None,
+            action=action[:80],
+            mux_video=mux_video,
+            lesson=lesson,
+            details=details or {},
+        )
+    except Exception:
+        logger.exception("Failed to write VideoAuditLog for action %s.", action)
+
+
+def format_duration_seconds(seconds):
+    if seconds is None:
+        return ""
+    try:
+        total = max(0, int(round(float(seconds))))
+    except (TypeError, ValueError):
+        return ""
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def mux_video_data(video, *, admin=False):
+    if video is None:
+        return None
+    data = {
+        "id": str(video.pk),
+        "status": video.status,
+        "ready": video.is_ready,
+        "duration_seconds": float(video.duration_seconds) if video.duration_seconds is not None else None,
+        "duration_formatted": format_duration_seconds(video.duration_seconds),
+        "aspect_ratio": video.aspect_ratio,
+        "max_width": video.max_width,
+        "max_height": video.max_height,
+        "created_at": video.created_at.isoformat(),
+        "ready_at": video.ready_at.isoformat() if video.ready_at else None,
+    }
+    if admin:
+        data.update(
+            {
+                "upload_id": video.upload_id,
+                "asset_id": video.asset_id,
+                "playback_id": video.playback_id,
+                "playback_policy": video.playback_policy,
+                "filename": video.filename,
+                "file_size": video.file_size,
+                "content_type": video.content_type,
+                "thumbnail_time": float(video.thumbnail_time) if video.thumbnail_time is not None else None,
+                "error_message": video.error_message,
+                "course_id": video.course_id,
+                "course_title": video.course.title if video.course_id and video.course else "",
+                "updated_at": video.updated_at.isoformat(),
+            }
+        )
+    return data
+
+
+def document_data(doc):
+    return {
+        "id": str(doc.pk),
+        "title": doc.title,
+        "filename": doc.filename,
+        "content_type": doc.content_type,
+        "file_size": doc.file_size,
+        "status": doc.status,
+        "course_id": doc.course_id,
+        "lesson_id": doc.lesson_id,
+        "created_at": doc.created_at.isoformat(),
+        "uploaded_at": doc.uploaded_at.isoformat() if doc.uploaded_at else None,
+    }
+
+
+def progress_data(progress):
+    if progress is None:
+        return {
+            "last_watched_position": 0.0,
+            "total_watch_time": 0,
+            "completion_percentage": 0,
+            "completed": False,
+            "completed_at": None,
+            "last_watched_at": None,
+        }
+    return {
+        "last_watched_position": float(progress.last_watched_position),
+        "total_watch_time": progress.total_watch_time,
+        "completion_percentage": progress.completion_percentage,
+        "completed": progress.completed,
+        "completed_at": progress.completed_at.isoformat() if progress.completed_at else None,
+        "last_watched_at": progress.last_watched_at.isoformat() if progress.last_watched_at else None,
+    }
+
 
 
 def money(value):
@@ -135,6 +265,11 @@ def course_data(course, *, detail=False):
         "difficulty": course.difficulty,
         "published": course.published,
         "featured": course.featured,
+        "instructor": {
+            "name": course.instructor_name,
+            "bio": course.instructor_bio,
+            "image": course.instructor_image_url,
+        },
         **pricing_data(course),
     }
     if detail:
@@ -171,6 +306,28 @@ def course_data(course, *, detail=False):
     return data
 
 
+def _admin_lesson_data(lesson):
+    return {
+        "id": lesson.pk,
+        "title": lesson.title,
+        "description": lesson.description,
+        "type": lesson.lesson_type,
+        "duration": lesson.duration or (format_duration_seconds(lesson.mux_video.duration_seconds) if lesson.mux_video_id and lesson.mux_video else ""),
+        "position": lesson.position,
+        "is_preview": lesson.is_preview,
+        "is_required": lesson.is_required,
+        "download_allowed": lesson.download_allowed,
+        "completion_rule": lesson.completion_rule,
+        "published": lesson.published,
+        "preview_content": lesson.preview_content,
+        "preview_resource_url": lesson.preview_resource_url,
+        "protected_resource_url": lesson.protected_resource_url,
+        "mux_video_id": str(lesson.mux_video_id) if lesson.mux_video_id else None,
+        "mux_video": mux_video_data(lesson.mux_video, admin=True) if lesson.mux_video_id else None,
+        "documents": [document_data(doc) for doc in lesson.documents.all()],
+    }
+
+
 def admin_course_data(course):
     data = course_data(course, detail=True)
     data.update(
@@ -192,6 +349,7 @@ def admin_course_data(course):
             "overview": course.overview,
             "enrollment_count": course.enrollments.filter(active=True).count(),
             "updated_at": course.updated_at.isoformat(),
+            "documents": [document_data(doc) for doc in course.documents.all()],
         }
     )
     data["modules"] = [
@@ -203,23 +361,8 @@ def admin_course_data(course):
             "thumbnail_url": module.thumbnail_url,
             "position": module.position,
             "lessons": [
-                {
-                    "id": lesson.pk,
-                    "title": lesson.title,
-                    "description": lesson.description,
-                    "type": lesson.lesson_type,
-                    "duration": lesson.duration,
-                    "position": lesson.position,
-                    "is_preview": lesson.is_preview,
-                    "is_required": lesson.is_required,
-                    "download_allowed": lesson.download_allowed,
-                    "completion_rule": lesson.completion_rule,
-                    "published": lesson.published,
-                    "preview_content": lesson.preview_content,
-                    "preview_resource_url": lesson.preview_resource_url,
-                    "protected_resource_url": lesson.protected_resource_url,
-                }
-                for lesson in module.lessons.all()
+                _admin_lesson_data(lesson)
+                for lesson in module.lessons.select_related("mux_video", "mux_video__course").prefetch_related("documents").all()
             ],
         }
         for module in course.modules.all()
@@ -293,32 +436,29 @@ def _admin_module_data(module):
         "thumbnail_url": module.thumbnail_url,
         "position": module.position,
         "lessons": [
-            {
-                "id": lesson.pk,
-                "title": lesson.title,
-                "description": lesson.description,
-                "type": lesson.lesson_type,
-                "duration": lesson.duration,
-                "position": lesson.position,
-                "is_preview": lesson.is_preview,
-                "is_required": lesson.is_required,
-                "download_allowed": lesson.download_allowed,
-                "completion_rule": lesson.completion_rule,
-                "published": lesson.published,
-                "preview_content": lesson.preview_content,
-                "preview_resource_url": lesson.preview_resource_url,
-                "protected_resource_url": lesson.protected_resource_url,
-            }
-            for lesson in module.lessons.all()
+            _admin_lesson_data(lesson)
+            for lesson in module.lessons.select_related("mux_video", "mux_video__course").prefetch_related("documents").all()
         ],
     }
 
 
 def order_data(order):
     payment = getattr(order, "payment", None)
+    is_test = bool(order.is_test_purchase or order.status == Order.Status.TEST_SUCCESS or (payment and payment.provider == "test"))
+    items = list(order.items.select_related("course").all())
+    active_enrollments = set(
+        Enrollment.objects.filter(
+            student_id=order.student_id,
+            course_id__in=[item.course_id for item in items],
+            active=True,
+        ).values_list("course_id", flat=True)
+    ) if items else set()
     return {
         "id": str(order.pk),
         "status": order.status,
+        "is_test_purchase": is_test,
+        "payment_mode": "TEST" if is_test else "LIVE",
+        "enrollment_status": "Active" if (items and len(active_enrollments) == len(items)) else ("Partial" if active_enrollments else "Pending"),
         "currency": order.currency,
         "subtotal": money(order.subtotal),
         "discount_amount": money(order.discount_amount),
@@ -346,8 +486,9 @@ def order_data(order):
                 "unit_price": money(item.unit_price),
                 "list_price": money(item.list_price),
                 "currency": item.currency,
+                "enrolled": item.course_id in active_enrollments,
             }
-            for item in order.items.select_related("course").all()
+            for item in items
         ],
     }
 
@@ -474,11 +615,18 @@ def checkout_quote(request):
     return JsonResponse(
         {
             "currency": quote["currency"],
+            "test_mode": bool(getattr(settings, "PAYMENT_TEST_MODE", False)),
             "items": [
                 {
                     "course_id": course.pk,
+                    "slug": course.slug,
                     "title": course.title,
+                    "image": course.cover_image_url,
+                    "duration": course.duration,
+                    "qualification": course.qualification,
+                    "instructor_name": course.instructor_name,
                     "unit_price": money(price),
+                    "list_price": money(course.list_price),
                     "currency": course.currency,
                 }
                 for course, price in quote["prices"]
@@ -575,7 +723,8 @@ def lesson_preview(request, slug, lesson_id):
 @require_POST
 @authenticated_student
 def checkout(request):
-    if not payments.configured():
+    test_mode = bool(getattr(settings, "PAYMENT_TEST_MODE", False))
+    if not test_mode and not payments.configured():
         return error("Online payments are not configured yet.", 503)
     data = json_body(request)
     if data is None or data.get("terms_accepted") is not True:
@@ -614,9 +763,19 @@ def checkout(request):
             if existing:
                 if existing.request_fingerprint != fingerprint:
                     return error("This checkout key was already used for a different cart.", 409)
+                if existing.status == Order.Status.TEST_SUCCESS or existing.is_test_purchase:
+                    return JsonResponse(
+                        {
+                            "test_mode": True,
+                            "order": order_data(existing),
+                            "detail": "Congratulations! Your course has been successfully enrolled.",
+                        },
+                        status=200,
+                    )
                 if hasattr(existing, "payment"):
                     return JsonResponse(
                         {
+                            "test_mode": False,
                             "order": order_data(existing),
                             "gateway": {
                                 "key_id": settings.RAZORPAY_KEY_ID,
@@ -652,10 +811,13 @@ def checkout(request):
                 if coupon is None:
                     raise ValueError("This coupon code is invalid.")
             quote = _quote(courses, coupon, student)
+            now = timezone.now()
             order = Order.objects.create(
                 student=student,
                 checkout_key=checkout_key,
                 request_fingerprint=fingerprint,
+                status=Order.Status.TEST_SUCCESS if test_mode else Order.Status.PENDING,
+                is_test_purchase=test_mode,
                 currency=quote["currency"],
                 subtotal=quote["subtotal"],
                 discount_amount=quote["discount"],
@@ -664,10 +826,12 @@ def checkout(request):
                 total_amount=quote["total"],
                 coupon=coupon,
                 coupon_code=coupon.code if coupon else "",
-                terms_accepted_at=timezone.now(),
+                terms_accepted_at=now,
+                paid_at=now if test_mode else None,
             )
+            created_items = []
             for course, price in quote["prices"]:
-                OrderItem.objects.create(
+                item = OrderItem.objects.create(
                     order=order,
                     course=course,
                     course_title=course.title,
@@ -675,6 +839,24 @@ def checkout(request):
                     list_price=course.list_price,
                     currency=course.currency,
                 )
+                created_items.append(item)
+
+            if test_mode:
+                Payment.objects.create(
+                    order=order,
+                    provider="test",
+                    provider_order_id=f"test_ord_{order.pk.hex[:16]}",
+                    provider_payment_id=f"test_pay_{uuid.uuid4().hex[:16]}",
+                    status=Payment.Status.TEST_SUCCESS,
+                    amount=order.total_amount,
+                    currency=order.currency,
+                )
+                for item in created_items:
+                    Enrollment.objects.update_or_create(
+                        student=student,
+                        course=item.course,
+                        defaults={"order_item": item, "active": True},
+                    )
     except ValueError as exc:
         return error(str(exc), 409)
     except IntegrityError:
@@ -683,6 +865,16 @@ def checkout(request):
             if existing and existing.request_fingerprint == fingerprint and hasattr(existing, "payment"):
                 return JsonResponse({"order": order_data(existing)}, status=200)
         return error("This checkout could not be created. Please try again.", 409)
+
+    if test_mode:
+        return JsonResponse(
+            {
+                "test_mode": True,
+                "order": order_data(order),
+                "detail": "Congratulations! Your course has been successfully enrolled.",
+            },
+            status=201,
+        )
 
     try:
         provider_order_id = payments.create_order(order)
@@ -697,6 +889,7 @@ def checkout(request):
     )
     return JsonResponse(
         {
+            "test_mode": False,
             "order": order_data(order),
             "gateway": {
                 "key_id": settings.RAZORPAY_KEY_ID,
@@ -854,25 +1047,83 @@ def my_courses(request):
     enrollments = (
         Enrollment.objects.filter(student=request.user, active=True)
         .select_related("course")
-        .prefetch_related("course__modules__lessons")
+        .prefetch_related(
+            "course__modules__lessons__mux_video",
+            "course__modules__lessons__documents",
+            "course__documents",
+            "lesson_progress",
+        )
     )
     results = []
     for enrollment in enrollments:
         course = enrollment.course
+        progress_by_lesson = {
+            item.lesson_id: item for item in enrollment.lesson_progress.all()
+        }
+        total_lessons = 0
+        completed_lessons = 0
+        total_watch_time = 0
+        modules_data = []
+        for module in course.modules.all():
+            published_lessons = [
+                lesson for lesson in module.lessons.all() if lesson.published
+            ]
+            lesson_items = []
+            for lesson in published_lessons:
+                total_lessons += 1
+                prog = progress_by_lesson.get(lesson.pk)
+                if prog and prog.completed:
+                    completed_lessons += 1
+                if prog:
+                    total_watch_time += prog.total_watch_time
+                item = lesson_data(lesson)
+                if lesson.mux_video_id and lesson.mux_video:
+                    item["video_status"] = lesson.mux_video.status
+                    item["video_ready"] = lesson.mux_video.is_ready
+                    item["video_duration_seconds"] = (
+                        float(lesson.mux_video.duration_seconds)
+                        if lesson.mux_video.duration_seconds is not None
+                        else None
+                    )
+                    item["video_aspect_ratio"] = lesson.mux_video.aspect_ratio
+                    if not item["duration"] and lesson.mux_video.duration_seconds is not None:
+                        item["duration"] = format_duration_seconds(lesson.mux_video.duration_seconds)
+                else:
+                    item["video_status"] = "ready" if lesson.protected_resource_url and lesson.lesson_type == "video" else None
+                    item["video_ready"] = bool(lesson.protected_resource_url and lesson.lesson_type == "video")
+                    item["video_duration_seconds"] = None
+                    item["video_aspect_ratio"] = ""
+                item["documents"] = [
+                    document_data(doc)
+                    for doc in lesson.documents.all()
+                    if doc.status == CourseResourceDocument.Status.UPLOADED
+                ]
+                item["progress"] = progress_data(prog)
+                lesson_items.append(item)
+            modules_data.append(
+                {
+                    "id": module.pk,
+                    "title": module.title,
+                    "description": module.description,
+                    "lessons": lesson_items,
+                }
+            )
+        course_progress_pct = round((completed_lessons / total_lessons) * 100) if total_lessons > 0 else 0
         serialized = course_data(course, detail=True)
         serialized.update(
             {
                 "enrollment_id": enrollment.pk,
                 "enrolled_at": enrollment.enrolled_at.isoformat(),
-                "modules": [
-                    {
-                        "id": module.pk,
-                        "title": module.title,
-                        "description": module.description,
-                        "lessons": [lesson_data(lesson) for lesson in module.lessons.filter(published=True)],
-                    }
-                    for module in course.modules.all()
+                "progress_percentage": course_progress_pct,
+                "completed_lessons_count": completed_lessons,
+                "total_lessons_count": total_lessons,
+                "total_watch_time_seconds": total_watch_time,
+                "course_documents": [
+                    document_data(doc)
+                    for doc in course.documents.all()
+                    if doc.status == CourseResourceDocument.Status.UPLOADED
                 ],
+                "modules": modules_data,
             }
         )
         results.append(serialized)
@@ -886,26 +1137,49 @@ def enrolled_lesson(request, enrollment_id, lesson_id):
         pk=enrollment_id,
         student=request.user,
         active=True,
-    ).first()
+    ).select_related("course").first()
     if enrollment is None:
         return error("Course access not found.", 404)
-    lesson = CourseLesson.objects.filter(
-        pk=lesson_id,
-        module__course=enrollment.course,
-        published=True,
-    ).first()
+    lesson = (
+        CourseLesson.objects.filter(
+            pk=lesson_id,
+            module__course=enrollment.course,
+            published=True,
+        )
+        .select_related("mux_video")
+        .prefetch_related("documents")
+        .first()
+    )
     if lesson is None:
         return error("Lesson not found.", 404)
+    prog = LessonProgress.objects.filter(student=request.user, lesson=lesson).first()
+    mux_video = lesson.mux_video if lesson.mux_video_id else None
+    has_mux = mux_video is not None
+    mux_ready = bool(mux_video and mux_video.is_ready)
     return JsonResponse(
         {
             "lesson": {
                 "id": lesson.pk,
                 "title": lesson.title,
                 "description": lesson.description,
+                "content": lesson.preview_content,
                 "type": lesson.lesson_type,
-                "duration": lesson.duration,
+                "duration": lesson.duration or (format_duration_seconds(mux_video.duration_seconds) if mux_video else ""),
+                "download_allowed": lesson.download_allowed,
+                "completion_rule": lesson.completion_rule,
                 "resource_url": lesson.protected_resource_url,
-                "available": bool(lesson.protected_resource_url),
+                "available": mux_ready or bool(lesson.protected_resource_url),
+                "has_mux_video": has_mux,
+                "video_status": mux_video.status if mux_video else ("ready" if lesson.protected_resource_url else None),
+                "video_ready": mux_ready,
+                "video_duration_seconds": float(mux_video.duration_seconds) if mux_video and mux_video.duration_seconds is not None else None,
+                "video_aspect_ratio": mux_video.aspect_ratio if mux_video else "",
+                "documents": [
+                    document_data(doc)
+                    for doc in lesson.documents.all()
+                    if doc.status == CourseResourceDocument.Status.UPLOADED
+                ],
+                "progress": progress_data(prog),
             }
         }
     )
@@ -1168,12 +1442,44 @@ def admin_module_lessons(request, module_id):
         return error("Preview content must be text.")
     if not isinstance(lesson.preview_resource_url, str) or not isinstance(lesson.protected_resource_url, str):
         return error("Lesson resource URLs must be text.")
+    mux_video_id = data.get("mux_video_id")
+    if mux_video_id not in (None, ""):
+        try:
+            mux_asset = MuxVideoAsset.objects.filter(pk=uuid.UUID(str(mux_video_id))).first()
+        except (ValueError, TypeError):
+            mux_asset = None
+        if mux_asset is None:
+            return error("Selected Mux video asset was not found.", 404)
+        lesson.mux_video = mux_asset
+        if not lesson.mux_video.course_id:
+            lesson.mux_video.course = module.course
+            lesson.mux_video.save(update_fields=("course", "updated_at"))
     try:
         lesson.full_clean()
         lesson.save()
     except ValidationError as exc:
         return JsonResponse({"detail": "Lesson validation failed.", "errors": exc.message_dict}, status=400)
-    return JsonResponse({"lesson": _admin_module_data(module)["lessons"][-1]}, status=201)
+    document_ids = data.get("document_ids")
+    if isinstance(document_ids, list):
+        valid_uuids = []
+        for raw_doc_id in document_ids:
+            try:
+                valid_uuids.append(uuid.UUID(str(raw_doc_id)))
+            except (ValueError, TypeError):
+                pass
+        if valid_uuids:
+            CourseResourceDocument.objects.filter(pk__in=valid_uuids).update(
+                lesson=lesson, course=module.course
+            )
+    if lesson.mux_video_id:
+        log_video_audit(
+            request.user,
+            "lesson.mux_video.attached",
+            mux_video=lesson.mux_video,
+            lesson=lesson,
+            details={"module_id": module.pk, "course_id": module.course_id},
+        )
+    return JsonResponse({"lesson": _admin_lesson_data(lesson)}, status=201)
 
 
 @require_POST
@@ -1204,12 +1510,21 @@ def admin_module_lesson_order(request, module_id):
 @require_POST
 @super_admin
 def admin_lesson_detail(request, lesson_id):
-    lesson = CourseLesson.objects.filter(pk=lesson_id).select_related("module").first()
+    lesson = CourseLesson.objects.filter(pk=lesson_id).select_related("module", "module__course", "mux_video").first()
     if lesson is None:
         return error("Lesson not found.", 404)
     data = json_body(request)
     if data is None:
         return error("Invalid lesson details.")
+    if data.get("delete") is True:
+        log_video_audit(
+            request.user,
+            "lesson.deleted",
+            mux_video=lesson.mux_video if lesson.mux_video_id else None,
+            details={"lesson_id": lesson.pk, "title": lesson.title},
+        )
+        lesson.delete()
+        return JsonResponse({"deleted": True})
     for key, field in (
         ("title", "title"),
         ("description", "description"),
@@ -1235,20 +1550,48 @@ def admin_lesson_detail(request, lesson_id):
             if not isinstance(data[key], bool):
                 return error(f"{key.replace('_', ' ').capitalize()} must be true or false.")
             setattr(lesson, key, data[key])
+    if "mux_video_id" in data:
+        raw_vid = data.get("mux_video_id")
+        if raw_vid in (None, ""):
+            if lesson.mux_video_id:
+                log_video_audit(
+                    request.user,
+                    "lesson.mux_video.detached",
+                    mux_video=lesson.mux_video,
+                    lesson=lesson,
+                )
+            lesson.mux_video = None
+        else:
+            try:
+                mux_asset = MuxVideoAsset.objects.filter(pk=uuid.UUID(str(raw_vid))).first()
+            except (ValueError, TypeError):
+                mux_asset = None
+            if mux_asset is None:
+                return error("Selected Mux video asset was not found.", 404)
+            lesson.mux_video = mux_asset
+            if not mux_asset.course_id:
+                mux_asset.course = lesson.module.course
+                mux_asset.save(update_fields=("course", "updated_at"))
+            log_video_audit(
+                request.user,
+                "lesson.mux_video.attached",
+                mux_video=mux_asset,
+                lesson=lesson,
+            )
     try:
         lesson.full_clean()
         lesson.save()
     except ValidationError as exc:
         return JsonResponse({"detail": "Lesson validation failed.", "errors": exc.message_dict}, status=400)
-    lesson_data_value = next(
-        item for item in _admin_module_data(lesson.module)["lessons"] if item["id"] == lesson.pk
-    )
-    return JsonResponse({"lesson": lesson_data_value})
+    lesson.refresh_from_db()
+    return JsonResponse({"lesson": _admin_lesson_data(lesson)})
 
 
-@require_GET
+@require_http_methods(["GET", "POST"])
 @super_admin
 def admin_coupon_list(request):
+    if request.method == "POST":
+        return admin_coupon_list_post(request)
     return JsonResponse(
         {
             "results": [
@@ -1323,19 +1666,38 @@ def admin_coupon_list_post(request):
 def admin_order_list(request):
     orders = Order.objects.select_related("student", "payment").prefetch_related("items__course", "refunds")
     results = []
+    real_revenue = Decimal("0.00")
+    real_orders_count = 0
+    test_orders_count = 0
     for order in orders:
         data = order_data(order)
+        refunded = (
+            order.refunds.filter(status=Refund.Status.PROCESSED).aggregate(total=Sum("amount"))["total"]
+            or Decimal("0.00")
+        )
         data.update(
             {
                 "student": {"email": order.student.email, "full_name": order.student.full_name},
-                "refunded_amount": money(
-                    order.refunds.filter(status=Refund.Status.PROCESSED).aggregate(total=Sum("amount"))["total"]
-                    or Decimal("0.00")
-                ),
+                "refunded_amount": money(refunded),
             }
         )
+        if data["is_test_purchase"]:
+            test_orders_count += 1
+        elif order.status in (Order.Status.PAID, Order.Status.PARTIALLY_REFUNDED):
+            real_orders_count += 1
+            real_revenue += max(Decimal("0.00"), order.total_amount - refunded)
         results.append(data)
-    return JsonResponse({"results": results})
+    return JsonResponse(
+        {
+            "results": results,
+            "summary": {
+                "real_revenue_total": money(real_revenue),
+                "real_orders_count": real_orders_count,
+                "test_orders_count": test_orders_count,
+                "test_mode_enabled": bool(getattr(settings, "PAYMENT_TEST_MODE", False)),
+            },
+        }
+    )
 
 
 @require_POST
@@ -1345,6 +1707,8 @@ def admin_refund(request, order_id):
     order = Order.objects.filter(pk=order_id).select_related("payment").first()
     if order is None:
         return error("Order not found.", 404)
+    if order.is_test_purchase or order.status == Order.Status.TEST_SUCCESS:
+        return error("Test purchases did not collect real payment and cannot be refunded.", 409)
     if order.status not in (Order.Status.PAID, Order.Status.PARTIALLY_REFUNDED):
         return error("Only paid orders can be refunded.", 409)
     payment = getattr(order, "payment", None)
@@ -1409,3 +1773,1368 @@ def admin_enrollment_list(request):
             ]
         }
     )
+
+
+# =============================================================================
+# Mux Video Direct Upload, Asset Management, Webhooks & Signed Playback
+# =============================================================================
+
+
+def _admin_video_row(video):
+    data = mux_video_data(video, admin=True)
+    lessons = [
+        {
+            "id": lesson.pk,
+            "title": lesson.title,
+            "published": lesson.published,
+            "module_id": lesson.module_id,
+            "module_title": lesson.module.title,
+            "course_id": lesson.module.course_id,
+            "course_title": lesson.module.course.title,
+            "course_published": lesson.module.course.published,
+        }
+        for lesson in video.lessons.select_related("module", "module__course").all()
+    ]
+    data["lessons"] = lessons
+    data["in_published_course"] = any(item["course_published"] for item in lessons)
+    return data
+
+
+@require_GET
+@super_admin
+def admin_mux_video_list(request):
+    query = (request.GET.get("q") or "").strip()
+    course_id = (request.GET.get("course_id") or "").strip()
+    status_filter = (request.GET.get("status") or "").strip()
+
+    videos = MuxVideoAsset.objects.select_related("course").prefetch_related(
+        "lessons__module__course"
+    )
+    if course_id.isdigit():
+        videos = videos.filter(
+            Q(course_id=int(course_id)) | Q(lessons__module__course_id=int(course_id))
+        ).distinct()
+    if status_filter and status_filter in MuxVideoAsset.Status.values:
+        videos = videos.filter(status=status_filter)
+    if query:
+        videos = videos.filter(
+            Q(filename__icontains=query)
+            | Q(asset_id__icontains=query)
+            | Q(upload_id__icontains=query)
+            | Q(course__title__icontains=query)
+            | Q(lessons__title__icontains=query)
+            | Q(lessons__module__course__title__icontains=query)
+        ).distinct()
+
+    missing_lessons_qs = (
+        CourseLesson.objects.filter(
+            lesson_type=CourseLesson.LessonType.VIDEO,
+            mux_video__isnull=True,
+        )
+        .select_related("module", "module__course")
+        .order_by("module__course__title", "module__position", "position")
+    )
+    if course_id.isdigit():
+        missing_lessons_qs = missing_lessons_qs.filter(module__course_id=int(course_id))
+    if query:
+        missing_lessons_qs = missing_lessons_qs.filter(
+            Q(title__icontains=query) | Q(module__course__title__icontains=query)
+        )
+
+    lessons_without_videos = [
+        {
+            "lesson_id": lesson.pk,
+            "lesson_title": lesson.title,
+            "lesson_published": lesson.published,
+            "module_id": lesson.module_id,
+            "module_title": lesson.module.title,
+            "course_id": lesson.module.course_id,
+            "course_title": lesson.module.course.title,
+            "course_published": lesson.module.course.published,
+            "has_legacy_url": bool(lesson.protected_resource_url),
+        }
+        for lesson in missing_lessons_qs[:200]
+    ]
+
+    return JsonResponse(
+        {
+            "results": [_admin_video_row(video) for video in videos[:200]],
+            "lessons_without_videos": lessons_without_videos,
+            "mux_configured": mux.configured(),
+            "signing_configured": mux.signing_configured(),
+            "max_upload_size_bytes": settings.MUX_MAX_UPLOAD_SIZE_BYTES,
+        }
+    )
+
+
+@require_POST
+@super_admin
+@rate_limited_api(limit=30, period=300)
+def admin_mux_create_upload(request):
+    data = json_body(request)
+    if data is None:
+        return error("Invalid upload request.")
+
+    filename = str(data.get("filename") or "").strip()
+    content_type = str(data.get("content_type") or "").strip()
+    file_size = data.get("file_size")
+    course_id = data.get("course_id")
+    lesson_id = data.get("lesson_id")
+    force = bool(data.get("force", False))
+
+    try:
+        mux.validate_video_upload_metadata(filename, content_type, file_size)
+    except ValueError as exc:
+        return error(str(exc), 400)
+
+    course = None
+    if course_id not in (None, ""):
+        if not isinstance(course_id, int) or isinstance(course_id, bool):
+            return error("Provide a valid course ID.")
+        course = Course.objects.filter(pk=course_id).first()
+        if course is None:
+            return error("Course not found.", 404)
+
+    lesson = None
+    if lesson_id not in (None, ""):
+        if not isinstance(lesson_id, int) or isinstance(lesson_id, bool):
+            return error("Provide a valid lesson ID.")
+        lesson = CourseLesson.objects.filter(pk=lesson_id).select_related("module", "module__course", "mux_video").first()
+        if lesson is None:
+            return error("Lesson not found.", 404)
+        if course is None:
+            course = lesson.module.course
+
+    # Duplicate upload protection within the last 15 minutes
+    if not force:
+        recent_cutoff = timezone.now() - timezone.timedelta(minutes=15)
+        dup_filter = MuxVideoAsset.objects.filter(
+            filename=filename,
+            file_size=file_size,
+            status__in=(
+                MuxVideoAsset.Status.WAITING_FOR_UPLOAD,
+                MuxVideoAsset.Status.UPLOADING,
+                MuxVideoAsset.Status.PROCESSING,
+            ),
+            created_at__gte=recent_cutoff,
+        )
+        if lesson is not None:
+            dup_filter = dup_filter.filter(lessons=lesson)
+        elif course is not None:
+            dup_filter = dup_filter.filter(course=course)
+        if dup_filter.exists():
+            return error(
+                "An upload for this video is already in progress. Wait for it to finish or cancel/replace it.",
+                409,
+            )
+
+    video = MuxVideoAsset(
+        course=course,
+        uploaded_by=request.user,
+        filename=filename[:255],
+        file_size=file_size,
+        content_type=content_type[:100],
+        status=MuxVideoAsset.Status.WAITING_FOR_UPLOAD,
+        playback_policy="signed",
+    )
+    passthrough = f"mux_video:{video.pk}"
+    if lesson is not None:
+        passthrough = f"{passthrough};lesson:{lesson.pk}"
+    video.passthrough = passthrough
+
+    request_origin = request.headers.get("Origin") or settings.MUX_CORS_ORIGIN or settings.PUBLIC_SITE_ORIGIN
+    try:
+        upload_info = mux.create_direct_upload(cors_origin=request_origin, passthrough=passthrough)
+    except mux.MuxError as exc:
+        return error(str(exc), exc.status_code)
+
+    with transaction.atomic():
+        video.upload_id = upload_info["upload_id"]
+        video.save()
+        if lesson is not None:
+            previous_video = lesson.mux_video if lesson.mux_video_id else None
+            lesson.mux_video = video
+            lesson.save(update_fields=("mux_video",))
+            log_video_audit(
+                request.user,
+                "mux.upload.created_for_lesson",
+                mux_video=video,
+                lesson=lesson,
+                details={
+                    "filename": filename,
+                    "file_size": file_size,
+                    "replaced_video_id": str(previous_video.pk) if previous_video else None,
+                },
+            )
+        else:
+            log_video_audit(
+                request.user,
+                "mux.upload.created",
+                mux_video=video,
+                details={"filename": filename, "file_size": file_size},
+            )
+
+    return JsonResponse(
+        {
+            "video": _admin_video_row(video),
+            "upload_url": upload_info["upload_url"],
+            "upload_id": upload_info["upload_id"],
+        },
+        status=201,
+    )
+
+
+def _apply_mux_asset_metadata(video: MuxVideoAsset, meta: dict) -> None:
+    if meta.get("asset_id") and not video.asset_id:
+        video.asset_id = meta["asset_id"]
+    if meta.get("playback_id"):
+        video.playback_id = meta["playback_id"]
+    if meta.get("duration_seconds") is not None:
+        video.duration_seconds = Decimal(str(meta["duration_seconds"])).quantize(CENT)
+    if meta.get("aspect_ratio"):
+        video.aspect_ratio = meta["aspect_ratio"]
+    if meta.get("max_width") is not None:
+        video.max_width = meta["max_width"]
+    if meta.get("max_height") is not None:
+        video.max_height = meta["max_height"]
+    if meta.get("error_message"):
+        video.error_message = meta["error_message"]
+
+
+@require_http_methods(["GET", "POST"])
+@super_admin
+def admin_mux_video_detail(request, video_id):
+    video = (
+        MuxVideoAsset.objects.filter(pk=video_id)
+        .select_related("course")
+        .prefetch_related("lessons__module__course")
+        .first()
+    )
+    if video is None:
+        return error("Video asset not found.", 404)
+
+    if request.method == "GET":
+        return JsonResponse({"video": _admin_video_row(video)})
+
+    data = json_body(request)
+    if data is None:
+        return error("Invalid video request.")
+    action = str(data.get("action") or "").strip().lower()
+
+    if action == "uploading":
+        if video.status == MuxVideoAsset.Status.WAITING_FOR_UPLOAD:
+            video.status = MuxVideoAsset.Status.UPLOADING
+            video.save(update_fields=("status", "updated_at"))
+        return JsonResponse({"video": _admin_video_row(video)})
+
+    if action == "upload_completed":
+        # Do NOT mark the video as ready immediately after browser upload finishes.
+        # Transition to PROCESSING and wait for the verified Mux webhook.
+        if video.status in (MuxVideoAsset.Status.WAITING_FOR_UPLOAD, MuxVideoAsset.Status.UPLOADING):
+            video.status = MuxVideoAsset.Status.PROCESSING
+            video.error_message = ""
+            video.save(update_fields=("status", "error_message", "updated_at"))
+            log_video_audit(request.user, "mux.upload.completed_browser", mux_video=video)
+        return JsonResponse({"video": _admin_video_row(video)})
+
+    if action == "upload_failed":
+        reason = str(data.get("error_message") or "Browser upload was interrupted or failed.")[:500]
+        if video.status != MuxVideoAsset.Status.READY:
+            video.status = MuxVideoAsset.Status.ERRORED
+            video.error_message = reason
+            video.save(update_fields=("status", "error_message", "updated_at"))
+            log_video_audit(request.user, "mux.upload.failed_browser", mux_video=video, details={"reason": reason})
+        return JsonResponse({"video": _admin_video_row(video)})
+
+    if action == "cancel":
+        if video.status in (MuxVideoAsset.Status.WAITING_FOR_UPLOAD, MuxVideoAsset.Status.UPLOADING):
+            if video.upload_id and mux.configured():
+                try:
+                    mux.cancel_direct_upload(video.upload_id)
+                except mux.MuxError:
+                    pass
+            video.status = MuxVideoAsset.Status.CANCELLED
+            video.save(update_fields=("status", "updated_at"))
+            log_video_audit(request.user, "mux.upload.cancelled", mux_video=video)
+        return JsonResponse({"video": _admin_video_row(video)})
+
+    if action == "attach":
+        lesson_id = data.get("lesson_id")
+        if not isinstance(lesson_id, int) or isinstance(lesson_id, bool):
+            return error("Provide a valid lesson ID to attach the video.")
+        lesson = CourseLesson.objects.filter(pk=lesson_id).select_related("module", "module__course").first()
+        if lesson is None:
+            return error("Lesson not found.", 404)
+        lesson.mux_video = video
+        if not lesson.duration and video.duration_seconds is not None:
+            lesson.duration = format_duration_seconds(video.duration_seconds)
+        lesson.save(update_fields=("mux_video", "duration"))
+        if not video.course_id:
+            video.course = lesson.module.course
+            video.save(update_fields=("course", "updated_at"))
+        log_video_audit(request.user, "mux.video.attached", mux_video=video, lesson=lesson)
+        return JsonResponse({"video": _admin_video_row(video), "lesson": _admin_lesson_data(lesson)})
+
+    if action == "detach":
+        lesson_id = data.get("lesson_id")
+        lessons_qs = video.lessons.all()
+        if isinstance(lesson_id, int) and not isinstance(lesson_id, bool):
+            lessons_qs = lessons_qs.filter(pk=lesson_id)
+        for lesson in lessons_qs:
+            lesson.mux_video = None
+            lesson.save(update_fields=("mux_video",))
+            log_video_audit(request.user, "mux.video.detached", mux_video=video, lesson=lesson)
+        return JsonResponse({"video": _admin_video_row(video)})
+
+    if action == "retry_sync":
+        try:
+            if video.upload_id and not video.asset_id:
+                upload_data = mux.get_direct_upload(video.upload_id)
+                if upload_data.get("asset_id"):
+                    video.asset_id = str(upload_data["asset_id"])
+                    video.status = MuxVideoAsset.Status.PROCESSING
+                elif upload_data.get("status") == "errored":
+                    video.status = MuxVideoAsset.Status.ERRORED
+                    err = upload_data.get("error", {})
+                    if isinstance(err, dict) and err.get("message"):
+                        video.error_message = str(err["message"])[:500]
+            if video.asset_id:
+                asset_data = mux.get_asset(video.asset_id)
+                meta = mux.extract_asset_metadata(asset_data)
+                _apply_mux_asset_metadata(video, meta)
+                if meta["status"] == "ready":
+                    if not video.playback_id:
+                        video.playback_id = mux.create_signed_playback_id(video.asset_id)
+                    video.status = MuxVideoAsset.Status.READY
+                    video.ready_at = video.ready_at or timezone.now()
+                    video.error_message = ""
+                elif meta["status"] == "errored":
+                    video.status = MuxVideoAsset.Status.ERRORED
+                else:
+                    video.status = MuxVideoAsset.Status.PROCESSING
+            video.save()
+            log_video_audit(request.user, "mux.video.synced", mux_video=video)
+        except mux.MuxError as exc:
+            return error(str(exc), exc.status_code)
+        return JsonResponse({"video": _admin_video_row(video)})
+
+    if action == "preview_token":
+        if not video.is_ready:
+            return error("Video is not ready for playback yet.", 409)
+        try:
+            bundle = mux.create_playback_bundle(
+                video.playback_id,
+                thumbnail_time=float(video.thumbnail_time) if video.thumbnail_time is not None else None,
+            )
+        except mux.MuxError as exc:
+            return error(str(exc), exc.status_code)
+        log_video_audit(request.user, "mux.video.admin_preview", mux_video=video)
+        return JsonResponse({"playback": bundle, "video": _admin_video_row(video)})
+
+    if action == "delete":
+        referenced_lessons = list(video.lessons.select_related("module", "module__course").all())
+        published_lessons = [
+            item for item in referenced_lessons if item.module.course.published
+        ]
+        if published_lessons:
+            titles = ", ".join(f"{item.module.course.title} ({item.title})" for item in published_lessons)
+            return error(
+                f"Cannot delete this video because it is used by a published course: {titles}. Replace or detach it first.",
+                409,
+            )
+        if referenced_lessons and not data.get("confirm"):
+            titles = ", ".join(f"{item.module.course.title} ({item.title})" for item in referenced_lessons)
+            return error(
+                f"This video is attached to draft lesson(s): {titles}. Confirm deletion to detach and delete it.",
+                409,
+            )
+        if video.asset_id and mux.configured():
+            try:
+                mux.delete_asset(video.asset_id)
+            except mux.MuxError as exc:
+                if exc.status_code != 404:
+                    return error(str(exc), exc.status_code)
+        log_video_audit(
+            request.user,
+            "mux.video.deleted",
+            details={
+                "video_id": str(video.pk),
+                "asset_id": video.asset_id,
+                "filename": video.filename,
+            },
+        )
+        video.delete()
+        return JsonResponse({"deleted": True})
+
+    return error("Unsupported video action.", 400)
+
+
+def _resolve_mux_video_from_webhook(event_type: str, data: dict) -> MuxVideoAsset | None:
+    asset_id = ""
+    upload_id = ""
+    passthrough = str(data.get("passthrough") or "")
+
+    if event_type.startswith("video.upload."):
+        upload_id = str(data.get("id") or "")
+        asset_id = str(data.get("asset_id") or "")
+        new_settings = data.get("new_asset_settings")
+        if not passthrough and isinstance(new_settings, dict):
+            passthrough = str(new_settings.get("passthrough") or "")
+    else:
+        asset_id = str(data.get("id") or "")
+        upload_id = str(data.get("upload_id") or "")
+
+    if asset_id:
+        existing = MuxVideoAsset.objects.select_for_update().filter(asset_id=asset_id).first()
+        if existing:
+            return existing
+    if upload_id:
+        existing = MuxVideoAsset.objects.select_for_update().filter(upload_id=upload_id).first()
+        if existing:
+            return existing
+    if passthrough.startswith("mux_video:"):
+        raw_id = passthrough.split(";")[0].partition(":")[2].strip()
+        try:
+            existing = MuxVideoAsset.objects.select_for_update().filter(pk=uuid.UUID(raw_id)).first()
+            if existing:
+                return existing
+        except (ValueError, TypeError):
+            pass
+    return None
+
+
+@csrf_exempt
+@require_POST
+def mux_webhook(request):
+    signature = request.headers.get("Mux-Signature", "")
+    if not mux.verify_webhook_signature(request.body, signature):
+        return error("Invalid Mux webhook signature.", 400)
+
+    try:
+        event = json.loads(request.body or b"{}")
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return error("Invalid Mux webhook payload.", 400)
+
+    if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+        return error("Invalid Mux webhook event.", 400)
+
+    event_type = event["type"].strip()
+    raw_event_id = str(event.get("id") or "").strip()
+    event_id = f"mux:{raw_event_id}" if raw_event_id else f"mux:{hashlib.sha256(request.body).hexdigest()}"
+    data = event.get("data")
+    if not isinstance(data, dict):
+        return error("Invalid Mux webhook data.", 400)
+
+    try:
+        with transaction.atomic():
+            WebhookEvent.objects.create(event_id=event_id, event_type=event_type)
+            video = _resolve_mux_video_from_webhook(event_type, data)
+            if video is None:
+                logger.info("Mux webhook %s did not match a local MuxVideoAsset.", event_type)
+                return JsonResponse({"detail": "Webhook acknowledged."})
+
+            if event_type == "video.upload.asset_created":
+                asset_id = str(data.get("asset_id") or "").strip()
+                if asset_id and not video.asset_id:
+                    video.asset_id = asset_id
+                if video.status != MuxVideoAsset.Status.READY:
+                    video.status = MuxVideoAsset.Status.PROCESSING
+                video.save()
+
+            elif event_type == "video.upload.cancelled":
+                if video.status != MuxVideoAsset.Status.READY:
+                    video.status = MuxVideoAsset.Status.CANCELLED
+                    video.save(update_fields=("status", "updated_at"))
+
+            elif event_type == "video.upload.errored":
+                err = data.get("error")
+                msg = ""
+                if isinstance(err, dict):
+                    msg = str(err.get("message") or "")
+                elif isinstance(err, str):
+                    msg = err
+                video.status = MuxVideoAsset.Status.ERRORED
+                video.error_message = (msg or "Mux direct upload failed.")[:1000]
+                video.save(update_fields=("status", "error_message", "updated_at"))
+
+            elif event_type in ("video.asset.created", "video.asset.updated"):
+                meta = mux.extract_asset_metadata(data)
+                _apply_mux_asset_metadata(video, meta)
+                if meta["status"] == "ready" and video.playback_id:
+                    video.status = MuxVideoAsset.Status.READY
+                    video.ready_at = video.ready_at or timezone.now()
+                    video.error_message = ""
+                elif video.status != MuxVideoAsset.Status.READY:
+                    video.status = MuxVideoAsset.Status.PROCESSING
+                video.save()
+
+            elif event_type == "video.asset.ready":
+                meta = mux.extract_asset_metadata(data)
+                _apply_mux_asset_metadata(video, meta)
+                if not video.playback_id and video.asset_id and mux.configured():
+                    try:
+                        video.playback_id = mux.create_signed_playback_id(video.asset_id)
+                    except mux.MuxError:
+                        logger.exception("Failed to create signed playback ID for asset %s.", video.asset_id)
+                if video.playback_id:
+                    video.status = MuxVideoAsset.Status.READY
+                    video.ready_at = timezone.now()
+                    video.error_message = ""
+                else:
+                    video.status = MuxVideoAsset.Status.PROCESSING
+                video.save()
+                if video.duration_seconds is not None:
+                    formatted = format_duration_seconds(video.duration_seconds)
+                    if formatted:
+                        video.lessons.filter(duration="").update(duration=formatted)
+
+            elif event_type == "video.asset.errored":
+                meta = mux.extract_asset_metadata(data)
+                _apply_mux_asset_metadata(video, meta)
+                video.status = MuxVideoAsset.Status.ERRORED
+                if not video.error_message:
+                    video.error_message = "Mux reported an error while encoding this video."
+                video.save()
+
+            elif event_type == "video.asset.deleted":
+                video.status = MuxVideoAsset.Status.CANCELLED
+                video.save(update_fields=("status", "updated_at"))
+
+    except IntegrityError:
+        return JsonResponse({"detail": "Webhook already processed."})
+
+    return JsonResponse({"detail": "Webhook processed."})
+
+
+@require_http_methods(["GET", "POST"])
+@authenticated_student
+@rate_limited_api(limit=300, period=300)
+def lesson_playback_token(request, enrollment_id, lesson_id):
+    enrollment = (
+        Enrollment.objects.filter(
+            pk=enrollment_id,
+            student=request.user,
+            active=True,
+        )
+        .select_related("course")
+        .first()
+    )
+    if enrollment is None:
+        return error("You do not have active access to this course.", 403)
+
+    lesson = (
+        CourseLesson.objects.filter(
+            pk=lesson_id,
+            module__course=enrollment.course,
+            published=True,
+        )
+        .select_related("mux_video")
+        .first()
+    )
+    if lesson is None:
+        return error("Lesson not found.", 404)
+
+    video = lesson.mux_video if lesson.mux_video_id else None
+    if video is None:
+        return error("No Mux video is configured for this lesson.", 404)
+
+    if video.status in (
+        MuxVideoAsset.Status.WAITING_FOR_UPLOAD,
+        MuxVideoAsset.Status.UPLOADING,
+        MuxVideoAsset.Status.PROCESSING,
+    ):
+        return JsonResponse(
+            {
+                "detail": "This video is currently processing and cannot be played yet.",
+                "video_status": video.status,
+            },
+            status=409,
+        )
+
+    if video.status == MuxVideoAsset.Status.ERRORED:
+        return JsonResponse(
+            {
+                "detail": "This video encountered a processing error and is temporarily unavailable.",
+                "video_status": video.status,
+            },
+            status=409,
+        )
+
+    if not video.is_ready:
+        return JsonResponse(
+            {
+                "detail": "This video is not ready for playback.",
+                "video_status": video.status,
+            },
+            status=409,
+        )
+
+    client_ip = (
+        request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+        or request.META.get("REMOTE_ADDR", "127.0.0.1")
+    )
+    watermark_nonce = hashlib.sha256(
+        f"{request.user.pk}:{enrollment.pk}:{timezone.now().timestamp()}".encode("utf-8")
+    ).hexdigest()[:16]
+    student_name = (
+        getattr(request.user, "full_name", None)
+        or (request.user.get_full_name().strip() if hasattr(request.user, "get_full_name") else "")
+        or request.user.email
+    )
+    watermark = {
+        "student_id": request.user.pk,
+        "student_name": student_name,
+        "student_email": request.user.email,
+        "client_ip": client_ip,
+        "session_nonce": watermark_nonce,
+        "issued_at": timezone.now().isoformat(),
+        "drm_protected": True,
+    }
+
+    try:
+        bundle = mux.create_playback_bundle(
+            video.playback_id,
+            thumbnail_time=float(video.thumbnail_time) if video.thumbnail_time is not None else None,
+            extra_claims={
+                "uid": request.user.pk,
+                "sid": watermark_nonce,
+                "drm": True,
+            },
+        )
+    except mux.MuxError as exc:
+        return error(str(exc), exc.status_code)
+
+    progress = LessonProgress.objects.filter(student=request.user, lesson=lesson).first()
+    return JsonResponse(
+        {
+            "lesson_id": lesson.pk,
+            "enrollment_id": enrollment.pk,
+            "video": mux_video_data(video, admin=False),
+            "playback": bundle,
+            "progress": progress_data(progress),
+            "watermark": watermark,
+            "security": {
+                "screen_capture_protection": True,
+                "dynamic_watermark": True,
+                "watermark_interval_seconds": 12,
+                "drm_supported_schemes": ["widevine", "fairplay", "playready"],
+                "download_allowed": bool(lesson.download_allowed),
+            },
+        }
+    )
+
+
+@require_http_methods(["GET", "POST"])
+@authenticated_student
+@rate_limited_api(limit=120, period=300)
+def lesson_progress_view(request, enrollment_id, lesson_id):
+    enrollment = (
+        Enrollment.objects.filter(
+            pk=enrollment_id,
+            student=request.user,
+            active=True,
+        )
+        .select_related("course")
+        .first()
+    )
+    if enrollment is None:
+        return error("Course access not found.", 404)
+
+    lesson = (
+        CourseLesson.objects.filter(
+            pk=lesson_id,
+            module__course=enrollment.course,
+            published=True,
+        )
+        .select_related("mux_video")
+        .first()
+    )
+    if lesson is None:
+        return error("Lesson not found.", 404)
+
+    if request.method == "GET":
+        progress = LessonProgress.objects.filter(student=request.user, lesson=lesson).first()
+        return JsonResponse({"progress": progress_data(progress)})
+
+    data = json_body(request)
+    if data is None:
+        return error("Invalid progress update.")
+
+    raw_position = data.get("position_seconds", data.get("last_watched_position", 0))
+    raw_watch_delta = data.get("watch_time_delta", 0)
+    raw_duration = data.get("duration_seconds")
+    mark_completed = data.get("completed")
+
+    try:
+        position = Decimal(str(raw_position or 0)).quantize(CENT)
+        if not position.is_finite() or position < 0:
+            raise ValueError
+    except (InvalidOperation, ValueError, TypeError):
+        return error("Provide a valid playback position.")
+
+    try:
+        watch_delta = int(round(float(raw_watch_delta or 0)))
+    except (ValueError, TypeError):
+        return error("Provide a valid watch time delta.")
+    if watch_delta < 0 or watch_delta > 120:
+        return error("Watch time update exceeds the allowed interval.")
+
+    known_duration = None
+    if lesson.mux_video_id and lesson.mux_video and lesson.mux_video.duration_seconds:
+        known_duration = Decimal(str(lesson.mux_video.duration_seconds)).quantize(CENT)
+    elif raw_duration not in (None, ""):
+        try:
+            candidate_duration = Decimal(str(raw_duration)).quantize(CENT)
+            if candidate_duration.is_finite() and candidate_duration > 0:
+                known_duration = candidate_duration
+        except (InvalidOperation, ValueError, TypeError):
+            pass
+
+    if known_duration is not None and known_duration > 0 and position > known_duration:
+        position = known_duration
+
+    now = timezone.now()
+    with transaction.atomic():
+        progress, created = LessonProgress.objects.select_for_update().get_or_create(
+            student=request.user,
+            lesson=lesson,
+            defaults={"enrollment": enrollment},
+        )
+        if progress.enrollment_id != enrollment.pk:
+            progress.enrollment = enrollment
+        was_completed_before = progress.completed if not created else False
+
+        # Cap watch_delta against actual wall-clock elapsed seconds * 2.2x max playback speed
+        if not created and progress.last_watched_at and watch_delta > 0:
+            elapsed_wall = max(1, int((now - progress.last_watched_at).total_seconds() * 2.2) + 3)
+            watch_delta = min(watch_delta, elapsed_wall, 60)
+        else:
+            watch_delta = min(watch_delta, 30)
+
+        progress.last_watched_position = position
+        progress.total_watch_time = progress.total_watch_time + max(0, watch_delta)
+
+        if known_duration is not None and known_duration > 0:
+            pct = int(
+                min(
+                    Decimal("100"),
+                    (position * Decimal("100") / known_duration).quantize(Decimal("1"), rounding=ROUND_HALF_UP),
+                )
+            )
+            progress.completion_percentage = max(progress.completion_percentage, pct)
+            if progress.completion_percentage >= 90 or (known_duration - position) <= Decimal("5.00"):
+                progress.completed = True
+                progress.completion_percentage = 100
+                if not progress.completed_at:
+                    progress.completed_at = now
+
+        if mark_completed is True and not progress.completed:
+            requires_video_watch = (
+                lesson.lesson_type == CourseLesson.LessonType.VIDEO
+                and (lesson.mux_video_id is not None or lesson.completion_rule == CourseLesson.CompletionRule.WATCH)
+            )
+            if requires_video_watch and known_duration and known_duration > 0:
+                if progress.completion_percentage < 85 and (known_duration - position) > Decimal("10.00"):
+                    return error(
+                        "Watch at least 85% of the video before marking this lesson complete.",
+                        409,
+                    )
+            progress.completed = True
+            progress.completion_percentage = 100
+            progress.completed_at = progress.completed_at or now
+
+        newly_completed = progress.completed and not was_completed_before
+        progress.save()
+
+        if watch_delta > 0 or newly_completed:
+            today_date = timezone.localdate()
+            daily_act, _ = StudentDailyActivity.objects.select_for_update().get_or_create(
+                student=request.user,
+                date=today_date,
+            )
+            if watch_delta > 0:
+                daily_act.watch_time_seconds += watch_delta
+            if newly_completed:
+                daily_act.lessons_completed += 1
+            daily_act.save()
+
+    total_lessons = CourseLesson.objects.filter(
+        module__course=enrollment.course, published=True
+    ).count()
+    completed_lessons = LessonProgress.objects.filter(
+        student=request.user,
+        lesson__module__course=enrollment.course,
+        lesson__published=True,
+        completed=True,
+    ).count()
+    course_progress_pct = round((completed_lessons / total_lessons) * 100) if total_lessons > 0 else 0
+    total_course_watch_time = (
+        LessonProgress.objects.filter(
+            student=request.user,
+            lesson__module__course=enrollment.course,
+        ).aggregate(total=Sum("total_watch_time"))["total"]
+        or 0
+    )
+
+    return JsonResponse(
+        {
+            "progress": progress_data(progress),
+            "course_progress": {
+                "enrollment_id": enrollment.pk,
+                "course_id": enrollment.course_id,
+                "progress_percentage": course_progress_pct,
+                "completed_lessons_count": completed_lessons,
+                "total_lessons_count": total_lessons,
+                "total_watch_time_seconds": total_course_watch_time,
+            },
+        }
+    )
+
+
+def sync_and_calculate_student_activity(student):
+    today = timezone.localdate()
+
+    existing_activities = list(StudentDailyActivity.objects.filter(student=student))
+    if not existing_activities:
+        progress_items = LessonProgress.objects.filter(student=student)
+        aggregated_by_date = {}
+        for p in progress_items:
+            p_date = p.last_watched_at or p.completed_at or p.created_at
+            if p_date:
+                d = timezone.localdate(p_date) if timezone.is_aware(p_date) else p_date.date()
+                if d not in aggregated_by_date:
+                    aggregated_by_date[d] = {"watch": 0, "completed": 0}
+                aggregated_by_date[d]["watch"] += p.total_watch_time or 0
+                if p.completed:
+                    aggregated_by_date[d]["completed"] += 1
+        for d, vals in aggregated_by_date.items():
+            StudentDailyActivity.objects.get_or_create(
+                student=student,
+                date=d,
+                defaults={
+                    "watch_time_seconds": vals["watch"],
+                    "lessons_completed": vals["completed"],
+                },
+            )
+        existing_activities = list(StudentDailyActivity.objects.filter(student=student))
+
+    act_map = {act.date: act for act in existing_activities}
+
+    today_act = act_map.get(today)
+    today_watch_seconds = today_act.watch_time_seconds if today_act else 0
+    today_lessons_done = today_act.lessons_completed if today_act else 0
+    today_minutes = round(today_watch_seconds / 60)
+
+    active_dates = {
+        act.date
+        for act in existing_activities
+        if act.watch_time_seconds >= 30 or act.lessons_completed > 0
+    }
+
+    yesterday = today - timedelta(days=1)
+    current_streak = 0
+    streak_cursor = None
+    if today in active_dates:
+        streak_cursor = today
+    elif yesterday in active_dates:
+        streak_cursor = yesterday
+
+    if streak_cursor:
+        while streak_cursor in active_dates:
+            current_streak += 1
+            streak_cursor -= timedelta(days=1)
+
+    longest_streak = 0
+    if active_dates:
+        sorted_dates = sorted(active_dates)
+        temp_streak = 1
+        max_s = 1
+        for idx in range(1, len(sorted_dates)):
+            if sorted_dates[idx] == sorted_dates[idx - 1] + timedelta(days=1):
+                temp_streak += 1
+                if temp_streak > max_s:
+                    max_s = temp_streak
+            else:
+                temp_streak = 1
+        longest_streak = max(max_s, current_streak)
+    else:
+        longest_streak = current_streak
+
+    start_of_week = today - timedelta(days=today.weekday())
+    day_labels = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    weekly_activity = []
+    weekly_total_seconds = 0
+    for i in range(7):
+        day_date = start_of_week + timedelta(days=i)
+        act = act_map.get(day_date)
+        secs = act.watch_time_seconds if act else 0
+        done = act.lessons_completed if act else 0
+        weekly_total_seconds += secs
+        mins = round(secs / 60)
+        hours = round(secs / 3600, 1)
+        is_active = day_date in active_dates
+        weekly_activity.append(
+            {
+                "day": day_labels[i],
+                "date": day_date.isoformat(),
+                "minutes": mins,
+                "hours": hours,
+                "lessons_completed": done,
+                "active": is_active,
+                "is_today": (day_date == today),
+                "is_future": (day_date > today),
+            }
+        )
+
+    start_heatmap = today - timedelta(days=153)
+    heatmap_cells = []
+    active_days_22w = 0
+    for day_offset in range(154):
+        cell_date = start_heatmap + timedelta(days=day_offset)
+        act = act_map.get(cell_date)
+        secs = act.watch_time_seconds if act else 0
+        done = act.lessons_completed if act else 0
+        mins = round(secs / 60)
+        level = 0
+        if done > 0 or mins >= 60:
+            level = 4
+        elif mins >= 30:
+            level = 3
+        elif mins >= 15:
+            level = 2
+        elif mins >= 1 or secs >= 30:
+            level = 1
+        if level > 0:
+            active_days_22w += 1
+        heatmap_cells.append(
+            {
+                "index": day_offset,
+                "date": cell_date.isoformat(),
+                "minutes": mins,
+                "lessons": done,
+                "level": level,
+            }
+        )
+
+    total_enrolled = Enrollment.objects.filter(student=student, active=True).count()
+    active_enrollments = Enrollment.objects.filter(student=student, active=True).select_related("course")
+
+    total_lessons = 0
+    completed_lessons = 0
+    completed_courses = 0
+
+    for enr in active_enrollments:
+        published_lessons = CourseLesson.objects.filter(module__course=enr.course, published=True)
+        c_total = published_lessons.count()
+        c_done = LessonProgress.objects.filter(
+            student=student,
+            lesson__in=published_lessons,
+            completed=True,
+        ).count()
+        total_lessons += c_total
+        completed_lessons += c_done
+        if c_total > 0 and c_done >= c_total:
+            completed_courses += 1
+
+    overall_progress = round((completed_lessons / total_lessons) * 100) if total_lessons > 0 else 0
+
+    milestones_definitions = [
+        {
+            "id": 1,
+            "tier": 1,
+            "title": "First Step",
+            "badge": "Bronze Catalyst",
+            "target_pct": 10,
+            "min_lessons": 1,
+            "description": "Completed your first lesson and unlocked your learning journey.",
+        },
+        {
+            "id": 2,
+            "tier": 2,
+            "title": "Momentum Builder",
+            "badge": "Silver Accelerator",
+            "target_pct": 25,
+            "min_lessons": max(1, round(total_lessons * 0.25)) if total_lessons else 2,
+            "description": "Reached 25% curriculum completion across enrolled courses.",
+        },
+        {
+            "id": 3,
+            "tier": 3,
+            "title": "Halfway Hero",
+            "badge": "Gold Achiever",
+            "target_pct": 50,
+            "min_lessons": max(1, round(total_lessons * 0.50)) if total_lessons else 4,
+            "description": "Surpassed 50% curriculum mastery. True dedication in motion.",
+        },
+        {
+            "id": 4,
+            "tier": 4,
+            "title": "Mastery Within Reach",
+            "badge": "Platinum Scholar",
+            "target_pct": 75,
+            "min_lessons": max(1, round(total_lessons * 0.75)) if total_lessons else 6,
+            "description": "Over 75% completed. Final sprint to comprehensive mastery.",
+        },
+        {
+            "id": 5,
+            "tier": 5,
+            "title": "Curriculum Master",
+            "badge": "Diamond Graduate",
+            "target_pct": 100,
+            "min_lessons": total_lessons if total_lessons else 8,
+            "description": "100% course curriculum mastered with verified completion.",
+        },
+    ]
+
+    all_milestones = []
+    current_milestone = None
+    next_milestone = None
+
+    for m in milestones_definitions:
+        achieved = (completed_lessons >= m["min_lessons"]) or (overall_progress >= m["target_pct"])
+        m_data = {
+            **m,
+            "achieved": achieved,
+        }
+        all_milestones.append(m_data)
+        if achieved:
+            current_milestone = m_data
+        elif next_milestone is None:
+            next_milestone = m_data
+
+    lessons_to_next = 0
+    if next_milestone:
+        target_lessons = next_milestone["min_lessons"]
+        lessons_to_next = max(1, target_lessons - completed_lessons)
+
+    daily_goal_minutes = 30
+    goal_progress_pct = min(100, round((today_minutes / daily_goal_minutes) * 100))
+
+    return {
+        "streak": {
+            "current_streak": current_streak,
+            "longest_streak": longest_streak,
+            "is_active_today": (today in active_dates),
+            "today_minutes": today_minutes,
+            "daily_goal_minutes": daily_goal_minutes,
+            "goal_progress_pct": goal_progress_pct,
+            "streak_alive": bool(streak_cursor is not None),
+        },
+        "weekly_activity": {
+            "days": weekly_activity,
+            "total_minutes": round(weekly_total_seconds / 60),
+            "total_hours": round(weekly_total_seconds / 3600, 1),
+            "active_days_this_week": sum(1 for d in weekly_activity if d["active"]),
+        },
+        "heatmap": {
+            "cells": heatmap_cells,
+            "active_days_count": active_days_22w,
+            "total_cells": 154,
+            "weeks_count": 22,
+        },
+        "milestones": {
+            "overall_progress": overall_progress,
+            "completed_lessons": completed_lessons,
+            "total_lessons": total_lessons,
+            "completed_courses": completed_courses,
+            "total_enrolled": total_enrolled,
+            "current_milestone": current_milestone,
+            "next_milestone": next_milestone,
+            "lessons_to_next": lessons_to_next,
+            "all_milestones": all_milestones,
+        },
+    }
+
+
+@require_http_methods(["GET"])
+@authenticated_student
+def student_activity_analytics(request):
+    data = sync_and_calculate_student_activity(request.user)
+    return JsonResponse(data)
+
+
+@require_POST
+@authenticated_student
+def enroll_free_course(request, slug):
+    course = Course.objects.filter(slug=slug, published=True, available=True).first()
+    if course is None:
+        return error("Course not found.", 404)
+    is_free = (
+        not course.purchase_eligible
+        or str((course.editor_data or {}).get("fields", {}).get("Free or Paid", "")) == "Free"
+    ) and course.current_price() is None
+    if not is_free:
+        return error("This course requires purchase at checkout.", 409)
+
+    enrollment, _ = Enrollment.objects.update_or_create(
+        student=request.user,
+        course=course,
+        defaults={"active": True},
+    )
+    return JsonResponse(
+        {
+            "enrollment_id": enrollment.pk,
+            "course_slug": course.slug,
+            "detail": "Enrolled in free course.",
+        },
+        status=201,
+    )
+
+
+# =============================================================================
+# Private AWS S3 Learning Documents & PDF Resources
+# =============================================================================
+
+
+@require_POST
+@super_admin
+@rate_limited_api(limit=40, period=300)
+def admin_s3_presign_upload(request):
+    data = json_body(request)
+    if data is None:
+        return error("Invalid document upload request.")
+
+    filename = str(data.get("filename") or "").strip()
+    title = str(data.get("title") or filename).strip()[:200]
+    content_type = str(data.get("content_type") or "application/pdf").strip()
+    file_size = data.get("file_size")
+    course_id = data.get("course_id")
+    lesson_id = data.get("lesson_id")
+
+    try:
+        normalized_type = s3.validate_document_metadata(filename, content_type, file_size)
+    except ValueError as exc:
+        return error(str(exc), 400)
+
+    course = None
+    if course_id not in (None, ""):
+        if not isinstance(course_id, int) or isinstance(course_id, bool):
+            return error("Provide a valid course ID.")
+        course = Course.objects.filter(pk=course_id).first()
+        if course is None:
+            return error("Course not found.", 404)
+
+    lesson = None
+    if lesson_id not in (None, ""):
+        if not isinstance(lesson_id, int) or isinstance(lesson_id, bool):
+            return error("Provide a valid lesson ID.")
+        lesson = CourseLesson.objects.filter(pk=lesson_id).select_related("module", "module__course").first()
+        if lesson is None:
+            return error("Lesson not found.", 404)
+        if course is None:
+            course = lesson.module.course
+
+    s3_key = s3.build_s3_key(
+        course_id=course.pk if course else None,
+        lesson_id=lesson.pk if lesson else None,
+        filename=filename,
+    )
+    try:
+        presigned = s3.create_presigned_upload_url(s3_key=s3_key, content_type=normalized_type)
+    except s3.S3StorageError as exc:
+        return error(str(exc), exc.status_code)
+
+    doc = CourseResourceDocument.objects.create(
+        course=course,
+        lesson=lesson,
+        uploaded_by=request.user,
+        title=title or filename,
+        filename=filename[:255],
+        s3_key=s3_key,
+        content_type=normalized_type,
+        file_size=file_size,
+        status=CourseResourceDocument.Status.PENDING,
+    )
+    log_video_audit(
+        request.user,
+        "s3.document.presigned_upload",
+        lesson=lesson,
+        details={"document_id": str(doc.pk), "filename": filename, "s3_key": s3_key},
+    )
+    return JsonResponse(
+        {
+            "document": document_data(doc),
+            "upload_url": presigned["upload_url"],
+            "content_type": presigned["content_type"],
+            "expires_at": presigned["expires_at"],
+        },
+        status=201,
+    )
+
+
+@require_http_methods(["GET", "POST"])
+@super_admin
+def admin_s3_document_detail(request, document_id):
+    doc = CourseResourceDocument.objects.filter(pk=document_id).select_related("course", "lesson").first()
+    if doc is None:
+        return error("Document not found.", 404)
+
+    if request.method == "GET":
+        return JsonResponse({"document": document_data(doc)})
+
+    data = json_body(request)
+    if data is None:
+        return error("Invalid document request.")
+    action = str(data.get("action") or "").strip().lower()
+
+    if action == "confirm":
+        if s3.configured():
+            try:
+                head = s3.verify_uploaded_object(doc.s3_key)
+                if head.get("content_length"):
+                    doc.file_size = head["content_length"]
+            except s3.S3StorageError as exc:
+                doc.status = CourseResourceDocument.Status.FAILED
+                doc.save(update_fields=("status",))
+                return error(str(exc), exc.status_code)
+        doc.status = CourseResourceDocument.Status.UPLOADED
+        doc.uploaded_at = timezone.now()
+        lesson_id = data.get("lesson_id")
+        if isinstance(lesson_id, int) and not isinstance(lesson_id, bool):
+            lesson = CourseLesson.objects.filter(pk=lesson_id).select_related("module").first()
+            if lesson:
+                doc.lesson = lesson
+                doc.course = lesson.module.course
+        doc.save()
+        log_video_audit(
+            request.user,
+            "s3.document.confirmed",
+            lesson=doc.lesson,
+            details={"document_id": str(doc.pk), "filename": doc.filename},
+        )
+        return JsonResponse({"document": document_data(doc)})
+
+    if action == "attach":
+        lesson_id = data.get("lesson_id")
+        if not isinstance(lesson_id, int) or isinstance(lesson_id, bool):
+            return error("Provide a valid lesson ID.")
+        lesson = CourseLesson.objects.filter(pk=lesson_id).select_related("module").first()
+        if lesson is None:
+            return error("Lesson not found.", 404)
+        doc.lesson = lesson
+        doc.course = lesson.module.course
+        doc.save(update_fields=("lesson", "course"))
+        return JsonResponse({"document": document_data(doc)})
+
+    if action == "delete":
+        if s3.configured():
+            try:
+                s3.delete_object(doc.s3_key)
+            except s3.S3StorageError as exc:
+                return error(str(exc), exc.status_code)
+        log_video_audit(
+            request.user,
+            "s3.document.deleted",
+            details={"document_id": str(doc.pk), "filename": doc.filename},
+        )
+        doc.delete()
+        return JsonResponse({"deleted": True})
+
+    return error("Unsupported document action.", 400)
+
+
+@require_GET
+@super_admin
+def admin_s3_document_access(request, document_id):
+    doc = CourseResourceDocument.objects.filter(pk=document_id).first()
+    if doc is None or doc.status != CourseResourceDocument.Status.UPLOADED:
+        return error("Uploaded document not found.", 404)
+    inline = request.GET.get("download") != "1"
+    try:
+        access = s3.create_presigned_download_url(
+            s3_key=doc.s3_key,
+            filename=doc.filename,
+            content_type=doc.content_type,
+            inline=inline,
+        )
+    except s3.S3StorageError as exc:
+        return error(str(exc), exc.status_code)
+    return JsonResponse({"document": document_data(doc), "access": access})
+
+
+@require_GET
+@authenticated_student
+@rate_limited_api(limit=60, period=300)
+def student_s3_document_access(request, enrollment_id, document_id):
+    enrollment = (
+        Enrollment.objects.filter(
+            pk=enrollment_id,
+            student=request.user,
+            active=True,
+        )
+        .select_related("course")
+        .first()
+    )
+    if enrollment is None:
+        return error("You do not have active access to this course.", 403)
+
+    doc = (
+        CourseResourceDocument.objects.filter(
+            pk=document_id,
+            status=CourseResourceDocument.Status.UPLOADED,
+        )
+        .select_related("lesson", "lesson__module")
+        .first()
+    )
+    if doc is None:
+        return error("Learning resource not found.", 404)
+
+    belongs_to_course = (
+        doc.course_id == enrollment.course_id
+        or (doc.lesson_id and doc.lesson.module.course_id == enrollment.course_id)
+    )
+    if not belongs_to_course:
+        return error("Learning resource not found for this course.", 404)
+    if doc.lesson_id and not doc.lesson.published:
+        return error("This lesson resource is not published yet.", 404)
+
+    wants_download = request.GET.get("download") == "1"
+    if wants_download and doc.lesson_id and not doc.lesson.download_allowed:
+        return error("Downloading is not enabled for this lesson resource.", 403)
+
+    try:
+        access = s3.create_presigned_download_url(
+            s3_key=doc.s3_key,
+            filename=doc.filename,
+            content_type=doc.content_type,
+            inline=not wants_download,
+        )
+    except s3.S3StorageError as exc:
+        return error(str(exc), exc.status_code)
+
+    client_ip = (
+        request.META.get("HTTP_X_FORWARDED_FOR", "").split(",")[0].strip()
+        or request.META.get("REMOTE_ADDR", "127.0.0.1")
+    )
+    watermark_nonce = hashlib.sha256(
+        f"doc:{request.user.pk}:{doc.pk}:{timezone.now().timestamp()}".encode("utf-8")
+    ).hexdigest()[:16]
+    student_name = (
+        getattr(request.user, "full_name", None)
+        or (request.user.get_full_name().strip() if hasattr(request.user, "get_full_name") else "")
+        or request.user.email
+    )
+    watermark = {
+        "student_id": request.user.pk,
+        "student_name": student_name,
+        "student_email": request.user.email,
+        "client_ip": client_ip,
+        "session_nonce": watermark_nonce,
+        "issued_at": timezone.now().isoformat(),
+        "document_id": doc.pk,
+    }
+
+    response = JsonResponse({
+        "document": document_data(doc),
+        "access": access,
+        "watermark": watermark,
+        "security": {
+            "download_allowed": bool(doc.lesson.download_allowed if doc.lesson_id else False),
+            "screen_capture_protection": True,
+            "watermark_required": True,
+        },
+    })
+    response["Cache-Control"] = "no-store, private"
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+

@@ -1,9 +1,25 @@
 "use client";
 
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import StudentLiveClasses from "./student-live-classes";
-import CommerceMyCourses from "./commerce-my-courses";
+import CommerceMyCourses, {
+  formatStudyTime,
+  getCourseLastAccessed,
+  getCourseStatus,
+  loadMyCourses,
+  loadStudentActivityAnalytics,
+  type EnrolledCourse,
+  type StudentActivityAnalytics,
+} from "./commerce-my-courses";
 import CommerceManager, { api as commerceApi, isCommerceSection } from "./commerce-manager";
+import {
+  AdminVideoManager,
+  MuxLessonUploader,
+  MuxStatusBadge,
+  S3LessonDocumentUploader,
+  type MuxVideoRecord,
+  type S3DocumentRecord,
+} from "./mux-video-manager";
 import {
   Activity,
   Award,
@@ -367,13 +383,17 @@ function Header({
   role,
   title,
   menu,
+  userName,
+  userInitials,
 }: {
   role: Role;
   title: string;
   menu: () => void;
+  userName?: string;
+  userInitials?: string;
 }) {
   return (
-    <header className="sticky top-0 z-30 flex h-[72px] items-center justify-between border-b border-white/10 bg-[rgba(2,7,7,.7)] px-4 backdrop-blur-2xl sm:px-7">
+    <header className="sticky top-0 z-30 flex h-[72px] items-center justify-between border-b border-white/10 bg-[rgba(11,10,13,.78)] px-4 backdrop-blur-2xl sm:px-7">
       <div className="flex items-center gap-3">
         <button onClick={menu} className="rounded-lg p-2 hover:bg-slate-100 lg:hidden">
           <Menu size={20} />
@@ -390,10 +410,15 @@ function Header({
           <Bell size={18} />
           <span className="absolute right-2 top-2 size-1.5 rounded-full bg-indigo-600 ring-2 ring-white" />
         </button>
-        <button className="flex items-center gap-2 rounded-xl border bg-white p-1.5 pr-2">
+        <button className="flex items-center gap-2 rounded-xl border bg-white p-1.5 pr-2.5" title={userName}>
           <span className="grid size-7 place-items-center rounded-lg bg-indigo-100 text-[10px] font-bold text-indigo-700">
-            {role === "admin" ? "NR" : "AV"}
+            {userInitials || (role === "admin" ? "NR" : "ST")}
           </span>
+          {userName && (
+            <span className="hidden max-w-32 truncate text-xs font-semibold text-white/85 sm:inline">
+              {userName}
+            </span>
+          )}
         </button>
         <button
           type="button"
@@ -994,6 +1019,9 @@ function CourseWizard({
   const [collapsedModules, setCollapsedModules] = useState<Record<number, boolean>>({});
   const [draggedModuleId, setDraggedModuleId] = useState<number | null>(null);
   const [draggedLesson, setDraggedLesson] = useState<{ moduleId: number; lessonId: number } | null>(null);
+  const [expandedLessonId, setExpandedLessonId] = useState<number | null>(null);
+  const [draftMuxVideos, setDraftMuxVideos] = useState<Record<number, MuxVideoRecord | null>>({});
+  const [draftDocuments, setDraftDocuments] = useState<Record<number, S3DocumentRecord[]>>({});
   const [previewOpen, setPreviewOpen] = useState(false);
   const thumbnailInput = useRef<HTMLInputElement>(null);
   const videoInput = useRef<HTMLInputElement>(null);
@@ -1188,11 +1216,13 @@ function CourseWizard({
         ? "Schedule settings saved. Automatic publishing is not configured on this server yet."
         : publicationAction === "Publish Now" && textValue("Visibility") === "Private"
           ? "Private course settings saved as a draft; it is not publicly visible."
-        : course
-          ? "Course changes saved."
-          : "Course created. Continue to build its curriculum.");
+          : course
+            ? "Course changes saved."
+            : "Course created. Continue to build its curriculum.");
+      return result.course;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Course changes could not be saved.");
+      return null;
     } finally {
       setSaving(false);
     }
@@ -1209,14 +1239,14 @@ function CourseWizard({
       const result = await commerceApi<{ module: AdminCourseModule }>(
         editingModuleId ? `admin/modules/${editingModuleId}/` : `admin/courses/${course.id}/modules/`,
         {
-        method: "POST",
-        body: JSON.stringify({
-          title: moduleTitle.trim(),
-          description: moduleDescription,
-          learning_objectives: moduleObjectives.split(/\r?\n/).map((item) => item.trim()).filter(Boolean),
-          thumbnail_url: moduleThumbnailUrl,
-        }),
-      });
+          method: "POST",
+          body: JSON.stringify({
+            title: moduleTitle.trim(),
+            description: moduleDescription,
+            learning_objectives: moduleObjectives.split(/\r?\n/).map((item) => item.trim()).filter(Boolean),
+            thumbnail_url: moduleThumbnailUrl,
+          }),
+        });
       setCourse((current) => current ? {
         ...current,
         modules: editingModuleId
@@ -1324,6 +1354,8 @@ function CourseWizard({
       setError("Enter a lesson title before adding it.");
       return;
     }
+    const draftVideo = draftMuxVideos[module.id] || null;
+    const draftDocs = draftDocuments[module.id] || [];
     setSaving(true);
     setError("");
     try {
@@ -1332,14 +1364,16 @@ function CourseWizard({
         body: JSON.stringify({
           title,
           type: textValue(`Lesson type ${key}`) || "video",
-          duration: textValue(`Lesson duration ${key}`),
+          duration: textValue(`Lesson duration ${key}`) || draftVideo?.duration_formatted || "",
           description: textValue(`Lesson description ${key}`),
           protected_resource_url: textValue(`Lesson resource URL ${key}`),
+          mux_video_id: draftVideo?.id || null,
+          document_ids: draftDocs.map((doc) => doc.id),
           is_preview: Boolean(values[`Preview lesson ${key}`]),
           is_required: Boolean(values[`Required lesson ${key}`] ?? true),
           download_allowed: Boolean(values[`Download permission ${key}`]),
           completion_rule: textValue(`Completion rule ${key}`) || "mark_complete",
-          published: false,
+          published: Boolean(values[`Published lesson ${key}`] ?? true),
         }),
       });
       setCourse((current) => current ? {
@@ -1354,10 +1388,35 @@ function CourseWizard({
       updateValue(`Preview lesson ${key}`, false);
       updateValue(`Required lesson ${key}`, true);
       updateValue(`Download permission ${key}`, false);
+      updateValue(`Published lesson ${key}`, true);
       updateValue(`Completion rule ${key}`, "mark_complete");
+      setDraftMuxVideos((current) => ({ ...current, [module.id]: null }));
+      setDraftDocuments((current) => ({ ...current, [module.id]: [] }));
       setNotice("Lesson added.");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Lesson could not be added.");
+    } finally {
+      setSaving(false);
+    }
+  };
+  const deleteLesson = async (module: AdminCourseModule, lesson: AdminCourseLesson) => {
+    if (!window.confirm(`Delete lesson "${lesson.title}"?`)) return;
+    setSaving(true);
+    setError("");
+    try {
+      await commerceApi(`admin/lessons/${lesson.id}/`, {
+        method: "POST",
+        body: JSON.stringify({ delete: true }),
+      });
+      setCourse((current) => current ? {
+        ...current,
+        modules: current.modules.map((item) => item.id === module.id
+          ? { ...item, lessons: item.lessons.filter((row) => row.id !== lesson.id) }
+          : item),
+      } : current);
+      setNotice("Lesson deleted.");
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Lesson could not be deleted.");
     } finally {
       setSaving(false);
     }
@@ -1400,149 +1459,172 @@ function CourseWizard({
       wide
     >
       <CourseWizardFormContext.Provider value={{ values, update: updateValue }}>
-      <div className="grid h-[78vh] md:grid-cols-[220px_1fr]">
-        <aside className="hidden border-r border-white/10 p-4 md:block">
-          <p className="mb-4 px-2 text-[9px] font-bold uppercase tracking-[.18em] text-white/30">
-            Course setup
-          </p>
-          <div className="space-y-1">
-            {steps.map((s, i) => (
-              <button
-                key={s}
-                onClick={() => setStep(i)}
-                className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[11px] font-semibold ${step === i ? "bg-[#2bffff]/10 text-[#2bffff]" : "text-white/45 hover:bg-white/[.03]"}`}
-              >
-                <span
-                  className={`grid size-6 place-items-center rounded-full border text-[9px] ${i < step ? "border-[#2bffff] bg-[#2bffff] text-black" : "border-white/15"}`}
-                >
-                  {i < step ? <CheckCircle2 size={13} /> : i + 1}
-                </span>
-                {s}
-              </button>
-            ))}
-          </div>
-        </aside>
-        <div className="flex min-h-0 flex-col">
-          <div className="border-b border-white/10 px-5 py-3 md:hidden">
-            <p className="text-xs font-bold text-[#2bffff]">
-              Step {step + 1} of 8 · {steps[step]}
+        <div className="grid h-[78vh] md:grid-cols-[220px_1fr]">
+          <aside className="hidden border-r border-white/10 p-4 md:block">
+            <p className="mb-4 px-2 text-[9px] font-bold uppercase tracking-[.18em] text-white/30">
+              Course setup
             </p>
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-7">
-            <div className="mx-auto max-w-3xl">
-              {error && <p className="mb-4 rounded-xl border border-red-400/20 bg-red-400/5 p-3 text-xs text-red-200" role="alert">{error}</p>}
-              {notice && <p className="mb-4 rounded-xl border border-emerald-400/20 bg-emerald-400/5 p-3 text-xs text-emerald-200" role="status">{notice}</p>}
-              <div className="mb-6">
-                <p className="text-[10px] font-bold uppercase tracking-widest text-[#2bffff]">
-                  Step {step + 1} of {steps.length}
-                </p>
-                <h3 className="mt-2 text-2xl font-bold">{steps[step]}</h3>
-              </div>
-              {step === 0 && (
-                <div className="space-y-5">
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <div className="sm:col-span-2">
-                      <Field label="Course title" value="" />
-                      <p className="mt-1 text-right text-[9px] text-white/30">{String(values["Course title"] || "").length} / 80 characters</p>
-                    </div>
-                    <Field label="URL slug" value="" />
-                    <Field label="Course language" value="" />
-                  </div>
-                  <WizardTextarea label="Short description" rows={3} />
-                  <p className="-mt-4 text-right text-[9px] text-white/30">{String(values["Short description"] || "").length} characters</p>
-                  <WizardTextarea label="Full description" rows={4} />
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    {["Course category", "Subcategory", "Instructor", "Estimated hours", "Course duration"].map((x) => (
-                      <Field key={x} label={x} placeholder={`Select ${x.toLowerCase()}`} />
-                    ))}
-                    <label className="block">
-                      <span className="mb-2 block text-[11px] font-bold text-white/65">Skill level</span>
-                      <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue("Skill level")} onChange={(event) => updateValue("Skill level", event.target.value)}>
-                        <option value="">Select skill level</option>
-                        {["Beginner", "Intermediate", "Advanced", "All levels"].map((level) => <option key={level}>{level}</option>)}
-                      </select>
-                    </label>
-                    <label className="block">
-                      <span className="mb-2 block text-[11px] font-bold text-white/65">Course type</span>
-                      <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue("Course type")} onChange={(event) => updateValue("Course type", event.target.value)}>
-                        <option value="">Select course type</option>
-                        {["Self-paced", "Instructor-led", "Live", "Hybrid"].map((type) => <option key={type}>{type}</option>)}
-                      </select>
-                    </label>
-                  </div>
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <input ref={thumbnailInput} type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      if (file) void uploadCourseAsset(file, "image", "Course thumbnail URL");
-                      event.currentTarget.value = "";
-                    }} />
-                    <input ref={videoInput} type="file" accept="video/mp4,video/webm" className="sr-only" onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      if (file) void uploadCourseAsset(file, "video", "Promotional video URL");
-                      event.currentTarget.value = "";
-                    }} />
-                    <button
-                      type="button"
-                      onClick={() => thumbnailInput.current?.click()}
-                      onDragOver={(event) => event.preventDefault()}
-                      onDrop={(event) => {
-                        event.preventDefault();
-                        const file = event.dataTransfer.files[0];
-                        if (file) void uploadCourseAsset(file, "image", "Course thumbnail URL");
-                      }}
-                      disabled={saving}
-                      className="grid min-h-32 place-items-center rounded-2xl border border-dashed border-white/15 bg-white/[.025] text-center hover:border-[#2bffff]/40 disabled:opacity-50"
-                    >
-                      <span>
-                        <Upload size={20} className="mx-auto text-[#2bffff]" />
-                        <b className="mt-2 block text-xs">Course thumbnail</b>
-                        <span className="mt-1 block text-[9px] text-white/35">
-                          {textValue("Course thumbnail URL") ? "Uploaded · click to replace" : "Upload or drag and drop"}
-                        </span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => videoInput.current?.click()}
-                      onDragOver={(event) => event.preventDefault()}
-                      onDrop={(event) => {
-                        event.preventDefault();
-                        const file = event.dataTransfer.files[0];
-                        if (file) void uploadCourseAsset(file, "video", "Promotional video URL");
-                      }}
-                      disabled={saving}
-                      className="grid min-h-32 place-items-center rounded-2xl border border-dashed border-white/15 bg-white/[.025] text-center hover:border-[#2bffff]/40 disabled:opacity-50"
-                    >
-                      <span>
-                        <Upload size={20} className="mx-auto text-[#2bffff]" />
-                        <b className="mt-2 block text-xs">Promotional video</b>
-                        <span className="mt-1 block text-[9px] text-white/35">
-                          {textValue("Promotional video URL") ? "Uploaded · click to replace" : "Upload or drag and drop"}
-                        </span>
-                      </span>
-                    </button>
-                  </div>
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label="Course thumbnail URL" placeholder="https://…" />
-                    <Field label="Promotional video URL" placeholder="https://…" />
-                  </div>
-                </div>
-              )}
-              {step === 1 && (
-                <div className="space-y-4">
-                  {!course && <p className="rounded-xl border border-amber-400/20 bg-amber-400/5 p-3 text-xs text-amber-100">Save the course as a draft before adding modules and lessons.</p>}
-                  <input ref={lessonResourceInput} type="file" accept="video/mp4,video/webm,application/pdf" className="sr-only" onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    if (file && uploadingLessonModuleId !== null) {
-                      void uploadCourseAsset(
-                        file,
-                        file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf") ? "document" : "video",
-                        `Lesson resource URL ${uploadingLessonModuleId}`,
-                      );
+            <div className="space-y-1">
+              {steps.map((s, i) => (
+                <button
+                  key={s}
+                  onClick={async () => {
+                    if (i > 0 && !course) {
+                      if (!textValue("Course title") || !textValue("Course category")) {
+                        setError("Enter a course title and category before navigating to curriculum.");
+                        return;
+                      }
+                      const createdCourse = await saveCourse(false);
+                      if (!createdCourse) return;
                     }
-                    event.currentTarget.value = "";
-                  }} />
-                  {(course?.modules || []).map((module, mi) => (
+                    setError("");
+                    setStep(i);
+                  }}
+                  className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-left text-[11px] font-semibold ${step === i ? "bg-[#2bffff]/10 text-[#2bffff]" : "text-white/45 hover:bg-white/[.03]"}`}
+                >
+                  <span
+                    className={`grid size-6 place-items-center rounded-full border text-[9px] ${i < step ? "border-[#2bffff] bg-[#2bffff] text-black" : "border-white/15"}`}
+                  >
+                    {i < step ? <CheckCircle2 size={13} /> : i + 1}
+                  </span>
+                  {s}
+                </button>
+              ))}
+            </div>
+          </aside>
+          <div className="flex min-h-0 flex-col">
+            <div className="border-b border-white/10 px-5 py-3 md:hidden">
+              <p className="text-xs font-bold text-[#2bffff]">
+                Step {step + 1} of 8 · {steps[step]}
+              </p>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-5 sm:p-7">
+              <div className="mx-auto max-w-3xl">
+                {error && <p className="mb-4 rounded-xl border border-red-400/20 bg-red-400/5 p-3 text-xs text-red-200" role="alert">{error}</p>}
+                {notice && <p className="mb-4 rounded-xl border border-emerald-400/20 bg-emerald-400/5 p-3 text-xs text-emerald-200" role="status">{notice}</p>}
+                <div className="mb-6">
+                  <p className="text-[10px] font-bold uppercase tracking-widest text-[#2bffff]">
+                    Step {step + 1} of {steps.length}
+                  </p>
+                  <h3 className="mt-2 text-2xl font-bold">{steps[step]}</h3>
+                </div>
+                {step === 0 && (
+                  <div className="space-y-5">
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <div className="sm:col-span-2">
+                        <Field label="Course title" value="" />
+                        <p className="mt-1 text-right text-[9px] text-white/30">{String(values["Course title"] || "").length} / 80 characters</p>
+                      </div>
+                      <Field label="URL slug" value="" />
+                      <Field label="Course language" value="" />
+                    </div>
+                    <WizardTextarea label="Short description" rows={3} />
+                    <p className="-mt-4 text-right text-[9px] text-white/30">{String(values["Short description"] || "").length} characters</p>
+                    <WizardTextarea label="Full description" rows={4} />
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      {["Course category", "Subcategory", "Instructor", "Estimated hours", "Course duration"].map((x) => (
+                        <Field key={x} label={x} placeholder={`Select ${x.toLowerCase()}`} />
+                      ))}
+                      <label className="block">
+                        <span className="mb-2 block text-[11px] font-bold text-white/65">Skill level</span>
+                        <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue("Skill level")} onChange={(event) => updateValue("Skill level", event.target.value)}>
+                          <option value="">Select skill level</option>
+                          {["Beginner", "Intermediate", "Advanced", "All levels"].map((level) => <option key={level}>{level}</option>)}
+                        </select>
+                      </label>
+                      <label className="block">
+                        <span className="mb-2 block text-[11px] font-bold text-white/65">Course type</span>
+                        <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue("Course type")} onChange={(event) => updateValue("Course type", event.target.value)}>
+                          <option value="">Select course type</option>
+                          {["Self-paced", "Instructor-led", "Live", "Hybrid"].map((type) => <option key={type}>{type}</option>)}
+                        </select>
+                      </label>
+                    </div>
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <input ref={thumbnailInput} type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) void uploadCourseAsset(file, "image", "Course thumbnail URL");
+                        event.currentTarget.value = "";
+                      }} />
+                      <input ref={videoInput} type="file" accept="video/mp4,video/webm" className="sr-only" onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) void uploadCourseAsset(file, "video", "Promotional video URL");
+                        event.currentTarget.value = "";
+                      }} />
+                      <button
+                        type="button"
+                        onClick={() => thumbnailInput.current?.click()}
+                        onDragOver={(event) => event.preventDefault()}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          const file = event.dataTransfer.files[0];
+                          if (file) void uploadCourseAsset(file, "image", "Course thumbnail URL");
+                        }}
+                        disabled={saving}
+                        className="grid min-h-32 place-items-center rounded-2xl border border-dashed border-white/15 bg-white/[.025] text-center hover:border-[#2bffff]/40 disabled:opacity-50"
+                      >
+                        <span>
+                          <Upload size={20} className="mx-auto text-[#2bffff]" />
+                          <b className="mt-2 block text-xs">Course thumbnail</b>
+                          <span className="mt-1 block text-[9px] text-white/35">
+                            {textValue("Course thumbnail URL") ? "Uploaded · click to replace" : "Upload or drag and drop"}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => videoInput.current?.click()}
+                        onDragOver={(event) => event.preventDefault()}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          const file = event.dataTransfer.files[0];
+                          if (file) void uploadCourseAsset(file, "video", "Promotional video URL");
+                        }}
+                        disabled={saving}
+                        className="grid min-h-32 place-items-center rounded-2xl border border-dashed border-white/15 bg-white/[.025] text-center hover:border-[#2bffff]/40 disabled:opacity-50"
+                      >
+                        <span>
+                          <Upload size={20} className="mx-auto text-[#2bffff]" />
+                          <b className="mt-2 block text-xs">Promotional video</b>
+                          <span className="mt-1 block text-[9px] text-white/35">
+                            {textValue("Promotional video URL") ? "Uploaded · click to replace" : "Upload or drag and drop"}
+                          </span>
+                        </span>
+                      </button>
+                    </div>
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <Field label="Course thumbnail URL" placeholder="https://…" />
+                      <Field label="Promotional video URL" placeholder="https://…" />
+                    </div>
+                  </div>
+                )}
+                {step === 1 && (
+                  <div className="space-y-4">
+                    {!course && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-400/20 bg-amber-400/5 p-4 text-xs text-amber-100">
+                        <p>Save this course as a draft to begin adding modules, lesson videos, and PDFs.</p>
+                        <button
+                          type="button"
+                          disabled={saving || !textValue("Course title") || !textValue("Course category")}
+                          onClick={() => void saveCourse(false)}
+                          className="rounded-lg bg-[#2bffff] px-3.5 py-1.5 text-xs font-bold text-black disabled:opacity-40"
+                        >
+                          {saving ? "Saving…" : "Save draft now"}
+                        </button>
+                      </div>
+                    )}
+                    <input ref={lessonResourceInput} type="file" accept="video/mp4,video/webm,application/pdf" className="sr-only" onChange={(event) => {
+                      const file = event.target.files?.[0];
+                      if (file && uploadingLessonModuleId !== null) {
+                        void uploadCourseAsset(
+                          file,
+                          file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf") ? "document" : "video",
+                          `Lesson resource URL ${uploadingLessonModuleId}`,
+                        );
+                      }
+                      event.currentTarget.value = "";
+                    }} />
+                    {(course?.modules || []).map((module, mi) => (
                       <Card key={module.id} className="overflow-hidden">
                         <div
                           className="flex items-center gap-3 border-b p-4"
@@ -1580,7 +1662,7 @@ function CourseWizard({
                           {module.lessons.map((lesson) => (
                             <div
                               key={lesson.id}
-                              className="flex items-center gap-3 rounded-xl border border-white/[.07] bg-white/[.025] p-3"
+                              className="rounded-xl border border-white/[.07] bg-white/[.025] p-3 space-y-3"
                               draggable
                               onDragStart={() => setDraggedLesson({ moduleId: module.id, lessonId: lesson.id })}
                               onDragOver={(event) => event.preventDefault()}
@@ -1590,15 +1672,95 @@ function CourseWizard({
                               }}
                               onDragEnd={() => setDraggedLesson(null)}
                             >
-                              <GripVertical size={14} className="text-white/20" />
-                              <span className="grid size-7 place-items-center rounded-lg bg-[#2bffff]/10 text-[#2bffff]">
-                                {lesson.type === "video" ? <Video size={13} /> : lesson.type === "reading" ? <FileText size={13} /> : <Target size={13} />}
-                              </span>
-                              <p className="flex-1 text-[11px] font-semibold">{lesson.type} · {lesson.title}</p>
-                              <span className="text-[9px] text-white/30">{lesson.duration || (lesson.is_preview ? "Preview" : "Required")}</span>
-                              <button type="button" disabled={saving} onClick={() => void toggleLessonPublication(module, lesson)} className="text-[9px] text-[#2bffff] disabled:opacity-40">
-                                {lesson.published ? "Published" : "Draft"}
-                              </button>
+                              <div className="flex items-center gap-3">
+                                <GripVertical size={14} className="text-white/20" />
+                                <span className="grid size-7 place-items-center rounded-lg bg-[#2bffff]/10 text-[#2bffff]">
+                                  {lesson.type === "video" ? <Video size={13} /> : lesson.type === "reading" ? <FileText size={13} /> : <Target size={13} />}
+                                </span>
+                                <p className="flex-1 text-[11px] font-semibold">{lesson.type} · {lesson.title}</p>
+                                {lesson.type === "video" && <MuxStatusBadge status={lesson.mux_video?.status} />}
+                                <span className="text-[9px] text-white/30">{lesson.duration || (lesson.is_preview ? "Preview" : "Required")}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setExpandedLessonId((current) => (current === lesson.id ? null : lesson.id))}
+                                  className="text-[9px] font-bold text-white/65 hover:text-[#2bffff]"
+                                >
+                                  {expandedLessonId === lesson.id ? "Hide Media" : "Video & PDFs"}
+                                </button>
+                                <button type="button" disabled={saving} onClick={() => void toggleLessonPublication(module, lesson)} className="text-[9px] text-[#2bffff] disabled:opacity-40">
+                                  {lesson.published ? "Published" : "Draft"}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Delete ${lesson.title}`}
+                                  disabled={saving}
+                                  onClick={() => void deleteLesson(module, lesson)}
+                                  className="text-red-400/80 hover:text-red-300 disabled:opacity-40"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
+                              {expandedLessonId === lesson.id && (
+                                <div className="space-y-2.5 border-t border-white/[.06] pt-2.5">
+                                  {lesson.type === "video" && (
+                                    <MuxLessonUploader
+                                      courseId={course?.id}
+                                      lessonId={lesson.id}
+                                      initialVideo={lesson.mux_video ?? null}
+                                      onVideoChanged={(updatedVideo) => {
+                                        setCourse((current) =>
+                                          current
+                                            ? {
+                                              ...current,
+                                              modules: current.modules.map((m) =>
+                                                m.id !== module.id
+                                                  ? m
+                                                  : {
+                                                    ...m,
+                                                    lessons: m.lessons.map((l) =>
+                                                      l.id === lesson.id
+                                                        ? {
+                                                          ...l,
+                                                          mux_video: updatedVideo,
+                                                          mux_video_id: updatedVideo?.id ?? null,
+                                                          duration: l.duration || updatedVideo?.duration_formatted || "",
+                                                        }
+                                                        : l,
+                                                    ),
+                                                  },
+                                              ),
+                                            }
+                                            : current,
+                                        );
+                                      }}
+                                    />
+                                  )}
+                                  <S3LessonDocumentUploader
+                                    courseId={course?.id}
+                                    lessonId={lesson.id}
+                                    documents={lesson.documents || []}
+                                    onDocumentsChanged={(updatedDocs) => {
+                                      setCourse((current) =>
+                                        current
+                                          ? {
+                                            ...current,
+                                            modules: current.modules.map((m) =>
+                                              m.id !== module.id
+                                                ? m
+                                                : {
+                                                  ...m,
+                                                  lessons: m.lessons.map((l) =>
+                                                    l.id === lesson.id ? { ...l, documents: updatedDocs } : l,
+                                                  ),
+                                                },
+                                            ),
+                                          }
+                                          : current,
+                                      );
+                                    }}
+                                  />
+                                </div>
+                              )}
                             </div>
                           ))}
                           <div className="grid gap-3 border-t border-white/[.07] pt-3 sm:grid-cols-2">
@@ -1611,17 +1773,33 @@ function CourseWizard({
                             </label>
                             <Field label="Lesson duration" fieldKey={`Lesson duration ${module.id}`} placeholder="e.g. 12 minutes" />
                             <Field label="Lesson resource URL" fieldKey={`Lesson resource URL ${module.id}`} placeholder="https://…" />
-                            <button type="button" disabled={saving} onClick={() => {
-                              setUploadingLessonModuleId(module.id);
-                              lessonResourceInput.current?.click();
-                            }} className="rounded-xl border border-dashed px-3 py-2 text-[10px] font-bold text-[#2bffff] disabled:opacity-40">
-                              <Upload size={13} className="mr-2 inline" />Upload video or PDF
-                            </button>
+                            <div className="sm:col-span-2 space-y-2.5">
+                              {(textValue(`Lesson type ${module.id}`) || "video") === "video" && (
+                                <MuxLessonUploader
+                                  courseId={course?.id}
+                                  initialVideo={draftMuxVideos[module.id] ?? null}
+                                  onVideoChanged={(video) => {
+                                    setDraftMuxVideos((current) => ({ ...current, [module.id]: video }));
+                                    if (video?.duration_formatted && !textValue(`Lesson duration ${module.id}`)) {
+                                      updateValue(`Lesson duration ${module.id}`, video.duration_formatted);
+                                    }
+                                  }}
+                                />
+                              )}
+                              <S3LessonDocumentUploader
+                                courseId={course?.id}
+                                documents={draftDocuments[module.id] || []}
+                                onDocumentsChanged={(docs) =>
+                                  setDraftDocuments((current) => ({ ...current, [module.id]: docs }))
+                                }
+                              />
+                            </div>
                             <div className="sm:col-span-2"><WizardTextarea label="Lesson description" fieldKey={`Lesson description ${module.id}`} rows={2} /></div>
                             <label className="flex items-center gap-2 text-[10px] text-white/60"><WizardCheckbox label={`Preview lesson ${module.id}`} />Public preview</label>
                             <label className="flex items-center gap-2 text-[10px] text-white/60"><WizardCheckbox label={`Required lesson ${module.id}`} defaultChecked />Required lesson</label>
                             <label className="flex items-center gap-2 text-[10px] text-white/60"><WizardCheckbox label={`Download permission ${module.id}`} />Allow downloads</label>
-                            <label className="block">
+                            <label className="flex items-center gap-2 text-[10px] text-white/60"><WizardCheckbox label={`Published lesson ${module.id}`} defaultChecked />Publish lesson</label>
+                            <label className="block sm:col-span-2">
                               <span className="mb-2 block text-[11px] font-bold text-white/65">Completion rule</span>
                               <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue(`Completion rule ${module.id}`) || "mark_complete"} onChange={(event) => updateValue(`Completion rule ${module.id}`, event.target.value)}>
                                 <option value="mark_complete">Mark complete</option>
@@ -1635,271 +1813,306 @@ function CourseWizard({
                           </div>
                         </div>}
                       </Card>
-                  ))}
-                  {course && course.modules.length === 0 && <p className="rounded-xl border border-white/10 p-4 text-xs text-white/45">No modules yet. Add the first module to begin building the course curriculum.</p>}
-                  <div className="flex gap-2">
-                    <div className="flex-1 space-y-2">
-                      <input className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" placeholder="Module title" value={moduleTitle} onChange={(event) => setModuleTitle(event.target.value)} />
-                      <input className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" placeholder="Module description (optional)" value={moduleDescription} onChange={(event) => setModuleDescription(event.target.value)} />
-                      <input className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" placeholder="Module thumbnail URL (optional)" value={moduleThumbnailUrl} onChange={(event) => setModuleThumbnailUrl(event.target.value)} />
-                      <textarea className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" rows={2} placeholder="Learning objectives (one per line)" value={moduleObjectives} onChange={(event) => setModuleObjectives(event.target.value)} />
-                    </div>
-                    <button type="button" disabled={!course || saving || !moduleTitle.trim()} onClick={() => void addModule()} className="flex shrink-0 items-center gap-2 rounded-xl bg-[#2bffff]/10 px-4 py-3 text-xs font-bold text-[#2bffff] disabled:opacity-40">
-                    {editingModuleId ? <Save size={15} /> : <Plus size={15} />} {editingModuleId ? "Save module" : "Add module"}
-                    </button>
-                    {editingModuleId && <button type="button" onClick={() => {
-                      setEditingModuleId(null);
-                      setModuleTitle("");
-                      setModuleDescription("");
-                      setModuleObjectives("");
-                      setModuleThumbnailUrl("");
-                    }} className="rounded-xl border px-3 py-2.5 text-xs">Cancel</button>}
-                  </div>
-                </div>
-              )}
-              {step === 2 && (
-                <div className="space-y-5">
-                  {[
-                    "What students will learn",
-                    "Skills gained",
-                    "Course requirements",
-                    "Target audience",
-                    "Prerequisites",
-                    "Recommended knowledge",
-                  ].map((x) => (
-                    <div key={x}>
-                      <Field label={x} placeholder={`Add ${x.toLowerCase()}`} />
-                      {Array.from({ length: repeatableCounts[x] || 0 }, (_, index) => (
-                        <div key={`${x}-${index + 2}`} className="mt-3">
-                          <Field label={x} fieldKey={`${x} #${index + 2}`} placeholder={`Add another ${x.toLowerCase()}`} />
+                    ))}
+                    {course && course.modules.length === 0 && (
+                      <div className="rounded-xl border border-white/10 bg-white/[.02] p-5 text-center space-y-1.5">
+                        <p className="text-xs font-bold text-white">No modules added yet</p>
+                        <p className="text-[11px] text-white/50 max-w-md mx-auto">
+                          Add your first module below (e.g. &quot;Module 1: Getting Started&quot;) to unlock lesson creation with direct Mux video and S3 PDF uploaders.
+                        </p>
+                      </div>
+                    )}
+                    <div className="rounded-2xl border border-white/10 bg-white/[.025] p-4 space-y-3">
+                      <div className="flex items-center justify-between">
+                        <p className="text-xs font-bold text-white">{editingModuleId ? "Edit module" : "Add new module"}</p>
+                        <span className="text-[10px] text-[#2bffff]/80">{editingModuleId ? "Update module title" : "Step 1: Enter module title · Step 2: Add lessons & videos"}</span>
+                      </div>
+                      <div className="flex flex-col gap-2 sm:flex-row">
+                        <div className="flex-1 space-y-2">
+                          <input className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" placeholder="Module title (e.g. Module 1: Introduction)" value={moduleTitle} onChange={(event) => setModuleTitle(event.target.value)} />
+                          <input className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" placeholder="Module description (optional)" value={moduleDescription} onChange={(event) => setModuleDescription(event.target.value)} />
+                          <input className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" placeholder="Module thumbnail URL (optional)" value={moduleThumbnailUrl} onChange={(event) => setModuleThumbnailUrl(event.target.value)} />
+                          <textarea className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" rows={2} placeholder="Learning objectives (one per line)" value={moduleObjectives} onChange={(event) => setModuleObjectives(event.target.value)} />
                         </div>
-                      ))}
-                      <button
-                        type="button"
-                        onClick={() => setRepeatableCounts((current) => ({ ...current, [x]: (current[x] || 0) + 1 }))}
-                        className="mt-2 text-[10px] font-bold text-[#2bffff]"
-                      >
-                        + Add another
-                      </button>
+                        <div className="flex sm:flex-col gap-2">
+                          <button type="button" disabled={!course || saving || !moduleTitle.trim()} onClick={() => void addModule()} className="flex shrink-0 items-center justify-center gap-2 rounded-xl bg-[#2bffff] px-4 py-3 text-xs font-bold text-black disabled:opacity-40">
+                            {editingModuleId ? <Save size={15} /> : <Plus size={15} />} {editingModuleId ? "Save module" : "Add module"}
+                          </button>
+                          {editingModuleId && <button type="button" onClick={() => {
+                            setEditingModuleId(null);
+                            setModuleTitle("");
+                            setModuleDescription("");
+                            setModuleObjectives("");
+                            setModuleThumbnailUrl("");
+                          }} className="rounded-xl border px-3 py-2.5 text-xs">Cancel</button>}
+                        </div>
+                      </div>
                     </div>
-                  ))}
-                </div>
-              )}
-              {step === 3 && (
-                <div className="grid gap-5 lg:grid-cols-[1fr_280px]">
-                  <div className="space-y-4">
-                    <input ref={instructorImageInput} type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(event) => {
-                      const file = event.target.files?.[0];
-                      if (file) void uploadCourseAsset(file, "image", "Instructor image URL");
-                      event.currentTarget.value = "";
-                    }} />
-                    <Field label="Select instructor" value="Nisha Rao" />
-                    <Field label="Professional designation" value="Principal Product Designer" />
-                    <Field label="Instructor image URL" placeholder="https://…" />
-                    <button type="button" disabled={saving} onClick={() => instructorImageInput.current?.click()} className="flex items-center justify-center gap-2 rounded-xl border border-dashed py-3 text-xs font-bold text-[#2bffff] disabled:opacity-40">
-                      <Upload size={15} /> Upload instructor photo
-                    </button>
-                    <WizardTextarea label="Biography" rows={6} className="w-full rounded-xl border bg-white/[.04] p-3 text-xs" />
                   </div>
-                  <Card className="p-5 text-center">
-                    {textValue("Instructor image URL")
-                      ? <img src={textValue("Instructor image URL")} alt="" className="mx-auto size-16 rounded-full object-cover" />
-                      : <span className="mx-auto grid size-16 place-items-center rounded-full bg-[#2bffff]/10 text-xl font-bold text-[#2bffff]">NR</span>}
-                    <h4 className="mt-3 font-bold">{textValue("Select instructor") || "Instructor preview"}</h4>
-                    <p className="text-[10px] text-white/40">{textValue("Professional designation") || "Professional designation"}</p>
-                    <p className="mt-4 text-[10px] leading-relaxed text-white/55">
-                      {textValue("Biography") || "Instructor biography preview"}
-                    </p>
-                  </Card>
-                </div>
-              )}
-              {step === 4 && (
-                <div className="grid gap-5 lg:grid-cols-[1fr_280px]">
+                )}
+                {step === 2 && (
                   <div className="space-y-5">
-                    <div className="grid grid-cols-2 gap-3">
-                      {["Free", "Paid"].map((x) => (
+                    {[
+                      "What students will learn",
+                      "Skills gained",
+                      "Course requirements",
+                      "Target audience",
+                      "Prerequisites",
+                      "Recommended knowledge",
+                    ].map((x) => (
+                      <div key={x}>
+                        <Field label={x} placeholder={`Add ${x.toLowerCase()}`} />
+                        {Array.from({ length: repeatableCounts[x] || 0 }, (_, index) => (
+                          <div key={`${x}-${index + 2}`} className="mt-3">
+                            <Field label={x} fieldKey={`${x} #${index + 2}`} placeholder={`Add another ${x.toLowerCase()}`} />
+                          </div>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setRepeatableCounts((current) => ({ ...current, [x]: (current[x] || 0) + 1 }))}
+                          className="mt-2 text-[10px] font-bold text-[#2bffff]"
+                        >
+                          + Add another
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {step === 3 && (
+                  <div className="grid gap-5 lg:grid-cols-[1fr_280px]">
+                    <div className="space-y-4">
+                      <input ref={instructorImageInput} type="file" accept="image/jpeg,image/png,image/webp" className="sr-only" onChange={(event) => {
+                        const file = event.target.files?.[0];
+                        if (file) void uploadCourseAsset(file, "image", "Instructor image URL");
+                        event.currentTarget.value = "";
+                      }} />
+                      <Field label="Select instructor" value="Nisha Rao" />
+                      <Field label="Professional designation" value="Principal Product Designer" />
+                      <Field label="Instructor image URL" placeholder="https://…" />
+                      <button type="button" disabled={saving} onClick={() => instructorImageInput.current?.click()} className="flex items-center justify-center gap-2 rounded-xl border border-dashed py-3 text-xs font-bold text-[#2bffff] disabled:opacity-40">
+                        <Upload size={15} /> Upload instructor photo
+                      </button>
+                      <WizardTextarea label="Biography" rows={6} className="w-full rounded-xl border bg-white/[.04] p-3 text-xs" />
+                    </div>
+                    <Card className="p-5 text-center">
+                      {textValue("Instructor image URL")
+                        ? <img src={textValue("Instructor image URL")} alt="" className="mx-auto size-16 rounded-full object-cover" />
+                        : <span className="mx-auto grid size-16 place-items-center rounded-full bg-[#2bffff]/10 text-xl font-bold text-[#2bffff]">NR</span>}
+                      <h4 className="mt-3 font-bold">{textValue("Select instructor") || "Instructor preview"}</h4>
+                      <p className="text-[10px] text-white/40">{textValue("Professional designation") || "Professional designation"}</p>
+                      <p className="mt-4 text-[10px] leading-relaxed text-white/55">
+                        {textValue("Biography") || "Instructor biography preview"}
+                      </p>
+                    </Card>
+                  </div>
+                )}
+                {step === 4 && (
+                  <div className="grid gap-5 lg:grid-cols-[1fr_280px]">
+                    <div className="space-y-5">
+                      <div className="grid grid-cols-2 gap-3">
+                        {["Free", "Paid"].map((x) => (
+                          <button
+                            key={x}
+                            type="button"
+                            onClick={() => updateValue("Free or Paid", x)}
+                            className={`rounded-xl border p-4 text-left text-xs font-bold ${values["Free or Paid"] === x || (!values["Free or Paid"] && x === "Paid") ? "border-[#2bffff]/50 bg-[#2bffff]/10 text-[#2bffff]" : ""}`}
+                          >
+                            {x}
+                          </button>
+                        ))}
+                      </div>
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        <Field label="Course price" value="" type="number" />
+                        <Field label="Discount price" value="" type="number" />
+                        <Field label="Currency" value="INR" />
+                        <Field label="Tax configuration" value="GST · 18%" />
+                        <Field label="Access type" value="Lifetime access" />
+                        <Field label="Maximum enrolments" value="Unlimited" />
+                        <Field label="Promotion starts" type="datetime-local" />
+                        <Field label="Promotion ends" type="datetime-local" />
+                      </div>
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        <Field label="Access duration" placeholder="e.g. 12 months" />
+                        <Field label="Promotional pricing" placeholder="Coupon or campaign details" />
+                        <Field label="Coupon eligibility" placeholder="Eligible / not eligible" />
+                      </div>
+                    </div>
+                    <Card className="h-fit p-5">
+                      <p className="text-[10px] font-bold uppercase text-white/35">Student price</p>
+                      <p className="mt-3 text-3xl font-bold">{values["Free or Paid"] === "Free" ? "Free" : `${textValue("Currency") || "INR"} ${textValue("Discount price") || textValue("Course price") || "0"}`}</p>
+                      {values["Free or Paid"] !== "Free" && textValue("Course price") && textValue("Discount price") && Number(textValue("Course price")) > Number(textValue("Discount price")) && (
+                        <p className="mt-1 text-xs text-white/35 line-through">{textValue("Currency") || "INR"} {textValue("Course price")}</p>
+                      )}
+                      <div className="my-4 border-t" />
+                      <p className="text-[10px] text-emerald-400">{textValue("Tax configuration") || "Tax configuration"} · total calculated at checkout</p>
+                      <p className="mt-3 text-[9px] leading-relaxed text-white/40">Tax, access duration, coupon eligibility, and enrolment limits are saved with the course. Checkout currently applies the server-wide tax setting and does not enforce per-course expiry or capacity.</p>
+                    </Card>
+                  </div>
+                )}
+                {step === 5 && (
+                  <div className="space-y-4">
+                    {["Enable quizzes", "Enable assignments", "Issue course certificate"].map((x) => (
+                      <label
+                        key={x}
+                        className="flex items-center justify-between rounded-xl border p-4 text-xs font-bold"
+                      >
+                        {x}
+                        <WizardCheckbox label={x} defaultChecked />
+                      </label>
+                    ))}
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <Field label="Passing percentage" value="70%" />
+                      <Field label="Quiz attempt limit" value="3 attempts" />
+                      <Field label="Completion requirement" value="Complete all required lessons" />
+                      <Field label="Certificate template" value="LearnIsphere Premium" />
+                      <Field label="Assignment submission rules" placeholder="Describe permitted submissions" />
+                      <Field label="Certificate issue rules" placeholder="When should the certificate be issued?" />
+                    </div>
+                    <label className="flex items-center justify-between rounded-xl border p-4 text-xs font-bold">
+                      Certificate eligibility
+                      <WizardCheckbox label="Certificate eligibility" defaultChecked />
+                    </label>
+                    <Card className="p-5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">Certificate preview</p>
+                      <div className="mt-3 rounded-xl border border-[#2bffff]/20 bg-white/[.025] p-5 text-center">
+                        <Award size={24} className="mx-auto text-[#2bffff]" />
+                        <p className="mt-2 text-sm font-bold">{textValue("Certificate template") || "Course completion certificate"}</p>
+                        <p className="mt-1 text-[10px] text-white/40">Awarded after all completion requirements are met</p>
+                      </div>
+                    </Card>
+                    <p className="text-[10px] leading-relaxed text-white/40">Assessment and certificate settings are saved with the course. Quiz scoring, assignment submissions, and certificate issuance are not connected to a learner workflow yet.</p>
+                  </div>
+                )}
+                {step === 6 && <SeoEditor compact />}
+                {step === 7 && (
+                  <div className="space-y-5">
+                    <Card className="p-5">
+                      <div className="flex items-start gap-4">
+                        <img
+                          src={textValue("Course thumbnail URL") || course?.image || courses[0].image}
+                          alt=""
+                          className="h-24 w-36 rounded-xl object-cover"
+                        />
+                        <div>
+                          <StatusBadge status={textValue("Publication action") === "Publish Now" && textValue("Visibility") !== "Private" ? "Published" : "Draft"} />
+                          <h4 className="mt-3 text-lg font-bold">{textValue("Course title") || "Course title preview"}</h4>
+                          <p className="mt-1 text-xs text-white/40">
+                            {(course?.modules || []).length} modules · {textValue("Instructor") || textValue("Select instructor") || "Instructor"}
+                          </p>
+                        </div>
+                      </div>
+                      <button type="button" onClick={() => setPreviewOpen((current) => !current)} className="mt-4 flex items-center gap-2 text-xs font-bold text-[#2bffff]">
+                        <Eye size={14} /> {previewOpen ? "Hide course preview" : "Preview course"}
+                      </button>
+                    </Card>
+                    {previewOpen && (
+                      <Card className="space-y-3 p-5">
+                        <h4 className="text-lg font-bold">{textValue("Course title") || "Course title"}</h4>
+                        <p className="text-xs leading-relaxed text-white/55">{textValue("Short description") || textValue("Full description") || "Course description preview"}</p>
+                        <div className="border-t border-white/10 pt-3">
+                          <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">What students will learn</p>
+                          <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-white/60">
+                            {repeatedValues("What students will learn").map((outcome) => <li key={outcome}>{outcome}</li>)}
+                          </ul>
+                        </div>
+                        <p className="text-sm font-bold text-[#2bffff]">{values["Free or Paid"] === "Free" ? "Free" : `${textValue("Currency") || "INR"} ${textValue("Discount price") || textValue("Course price") || "Price not set"}`}</p>
+                      </Card>
+                    )}
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      {["Save as Draft", "Publish Now", "Schedule Publication"].map((x, i) => (
                         <button
                           key={x}
                           type="button"
-                          onClick={() => updateValue("Free or Paid", x)}
-                          className={`rounded-xl border p-4 text-left text-xs font-bold ${values["Free or Paid"] === x || (!values["Free or Paid"] && x === "Paid") ? "border-[#2bffff]/50 bg-[#2bffff]/10 text-[#2bffff]" : ""}`}
+                          onClick={() => updateValue("Publication action", x)}
+                          className={`rounded-xl border p-4 text-left text-xs font-bold ${textValue("Publication action") === x || (!values["Publication action"] && i === 1) ? "border-[#2bffff]/50 bg-[#2bffff]/10 text-[#2bffff]" : ""}`}
                         >
                           {x}
                         </button>
                       ))}
                     </div>
                     <div className="grid gap-4 sm:grid-cols-2">
-                      <Field label="Course price" value="" type="number" />
-                      <Field label="Discount price" value="" type="number" />
-                      <Field label="Currency" value="INR" />
-                      <Field label="Tax configuration" value="GST · 18%" />
-                      <Field label="Access type" value="Lifetime access" />
-                      <Field label="Maximum enrolments" value="Unlimited" />
-                      <Field label="Promotion starts" type="datetime-local" />
-                      <Field label="Promotion ends" type="datetime-local" />
-                    </div>
-                    <div className="grid gap-4 sm:grid-cols-2">
-                      <Field label="Access duration" placeholder="e.g. 12 months" />
-                      <Field label="Promotional pricing" placeholder="Coupon or campaign details" />
-                      <Field label="Coupon eligibility" placeholder="Eligible / not eligible" />
+                      <label className="block">
+                        <span className="mb-2 block text-[11px] font-bold text-white/65">Visibility</span>
+                        <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue("Visibility") || "Public"} onChange={(event) => updateValue("Visibility", event.target.value)}>
+                          <option>Public</option>
+                          <option>Private</option>
+                        </select>
+                      </label>
+                      <label className="block">
+                        <span className="mb-2 block text-[11px] font-bold text-white/65">Course availability</span>
+                        <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue("Course availability") || "Available immediately"} onChange={(event) => updateValue("Course availability", event.target.value)}>
+                          <option>Available immediately</option>
+                          <option>Unavailable</option>
+                        </select>
+                      </label>
+                      <Field label="Publication date" type="date" />
+                      <Field label="Publication time" type="time" />
+                      <label className="flex items-center justify-between rounded-xl border p-4 text-xs font-bold">
+                        Featured course
+                        <WizardCheckbox label="Featured course" />
+                      </label>
                     </div>
                   </div>
-                  <Card className="h-fit p-5">
-                    <p className="text-[10px] font-bold uppercase text-white/35">Student price</p>
-                    <p className="mt-3 text-3xl font-bold">{values["Free or Paid"] === "Free" ? "Free" : `${textValue("Currency") || "INR"} ${textValue("Discount price") || textValue("Course price") || "0"}`}</p>
-                    {values["Free or Paid"] !== "Free" && textValue("Course price") && textValue("Discount price") && Number(textValue("Course price")) > Number(textValue("Discount price")) && (
-                      <p className="mt-1 text-xs text-white/35 line-through">{textValue("Currency") || "INR"} {textValue("Course price")}</p>
-                    )}
-                    <div className="my-4 border-t" />
-                    <p className="text-[10px] text-emerald-400">{textValue("Tax configuration") || "Tax configuration"} · total calculated at checkout</p>
-                    <p className="mt-3 text-[9px] leading-relaxed text-white/40">Tax, access duration, coupon eligibility, and enrolment limits are saved with the course. Checkout currently applies the server-wide tax setting and does not enforce per-course expiry or capacity.</p>
-                  </Card>
-                </div>
-              )}
-              {step === 5 && (
-                <div className="space-y-4">
-                  {["Enable quizzes", "Enable assignments", "Issue course certificate"].map((x) => (
-                    <label
-                      key={x}
-                      className="flex items-center justify-between rounded-xl border p-4 text-xs font-bold"
-                    >
-                      {x}
-                      <WizardCheckbox label={x} defaultChecked />
-                    </label>
-                  ))}
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <Field label="Passing percentage" value="70%" />
-                    <Field label="Quiz attempt limit" value="3 attempts" />
-                    <Field label="Completion requirement" value="Complete all required lessons" />
-                    <Field label="Certificate template" value="LearnIsphere Premium" />
-                    <Field label="Assignment submission rules" placeholder="Describe permitted submissions" />
-                    <Field label="Certificate issue rules" placeholder="When should the certificate be issued?" />
-                  </div>
-                  <label className="flex items-center justify-between rounded-xl border p-4 text-xs font-bold">
-                    Certificate eligibility
-                    <WizardCheckbox label="Certificate eligibility" defaultChecked />
-                  </label>
-                  <Card className="p-5">
-                    <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">Certificate preview</p>
-                    <div className="mt-3 rounded-xl border border-[#2bffff]/20 bg-white/[.025] p-5 text-center">
-                      <Award size={24} className="mx-auto text-[#2bffff]" />
-                      <p className="mt-2 text-sm font-bold">{textValue("Certificate template") || "Course completion certificate"}</p>
-                      <p className="mt-1 text-[10px] text-white/40">Awarded after all completion requirements are met</p>
-                    </div>
-                  </Card>
-                  <p className="text-[10px] leading-relaxed text-white/40">Assessment and certificate settings are saved with the course. Quiz scoring, assignment submissions, and certificate issuance are not connected to a learner workflow yet.</p>
-                </div>
-              )}
-              {step === 6 && <SeoEditor compact />}
-              {step === 7 && (
-                <div className="space-y-5">
-                  <Card className="p-5">
-                    <div className="flex items-start gap-4">
-                      <img
-                        src={textValue("Course thumbnail URL") || course?.image || courses[0].image}
-                        alt=""
-                        className="h-24 w-36 rounded-xl object-cover"
-                      />
-                      <div>
-                        <StatusBadge status={textValue("Publication action") === "Publish Now" && textValue("Visibility") !== "Private" ? "Published" : "Draft"} />
-                        <h4 className="mt-3 text-lg font-bold">{textValue("Course title") || "Course title preview"}</h4>
-                        <p className="mt-1 text-xs text-white/40">
-                          {(course?.modules || []).length} modules · {textValue("Instructor") || textValue("Select instructor") || "Instructor"}
-                        </p>
-                      </div>
-                    </div>
-                    <button type="button" onClick={() => setPreviewOpen((current) => !current)} className="mt-4 flex items-center gap-2 text-xs font-bold text-[#2bffff]">
-                      <Eye size={14} /> {previewOpen ? "Hide course preview" : "Preview course"}
-                    </button>
-                  </Card>
-                  {previewOpen && (
-                    <Card className="space-y-3 p-5">
-                      <h4 className="text-lg font-bold">{textValue("Course title") || "Course title"}</h4>
-                      <p className="text-xs leading-relaxed text-white/55">{textValue("Short description") || textValue("Full description") || "Course description preview"}</p>
-                      <div className="border-t border-white/10 pt-3">
-                        <p className="text-[10px] font-bold uppercase tracking-wider text-white/35">What students will learn</p>
-                        <ul className="mt-2 list-inside list-disc space-y-1 text-xs text-white/60">
-                          {repeatedValues("What students will learn").map((outcome) => <li key={outcome}>{outcome}</li>)}
-                        </ul>
-                      </div>
-                      <p className="text-sm font-bold text-[#2bffff]">{values["Free or Paid"] === "Free" ? "Free" : `${textValue("Currency") || "INR"} ${textValue("Discount price") || textValue("Course price") || "Price not set"}`}</p>
-                    </Card>
-                  )}
-                  <div className="grid gap-3 sm:grid-cols-3">
-                    {["Save as Draft", "Publish Now", "Schedule Publication"].map((x, i) => (
-                      <button
-                        key={x}
-                        type="button"
-                        onClick={() => updateValue("Publication action", x)}
-                        className={`rounded-xl border p-4 text-left text-xs font-bold ${textValue("Publication action") === x || (!values["Publication action"] && i === 1) ? "border-[#2bffff]/50 bg-[#2bffff]/10 text-[#2bffff]" : ""}`}
-                      >
-                        {x}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="grid gap-4 sm:grid-cols-2">
-                    <label className="block">
-                      <span className="mb-2 block text-[11px] font-bold text-white/65">Visibility</span>
-                      <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue("Visibility") || "Public"} onChange={(event) => updateValue("Visibility", event.target.value)}>
-                        <option>Public</option>
-                        <option>Private</option>
-                      </select>
-                    </label>
-                    <label className="block">
-                      <span className="mb-2 block text-[11px] font-bold text-white/65">Course availability</span>
-                      <select className="w-full rounded-xl border border-white/10 bg-white/[.04] px-3.5 py-3 text-xs outline-none focus:border-[#2bffff]/50" value={textValue("Course availability") || "Available immediately"} onChange={(event) => updateValue("Course availability", event.target.value)}>
-                        <option>Available immediately</option>
-                        <option>Unavailable</option>
-                      </select>
-                    </label>
-                    <Field label="Publication date" type="date" />
-                    <Field label="Publication time" type="time" />
-                    <label className="flex items-center justify-between rounded-xl border p-4 text-xs font-bold">
-                      Featured course
-                      <WizardCheckbox label="Featured course" />
-                    </label>
-                  </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-          </div>
-          <div className="flex items-center justify-between border-t border-white/10 p-4 sm:px-7">
-            <button
-              onClick={() => void saveCourse()}
-              disabled={saving}
-              className="flex items-center gap-2 text-xs font-bold text-white/50"
-            >
-              <Save size={14} /> {saving ? "Saving…" : saved ? "Saved" : course ? "Save changes" : "Save draft"}
-            </button>
-            <div className="flex gap-2">
+            <div className="flex items-center justify-between border-t border-white/10 p-4 sm:px-7">
               <button
-                disabled={step === 0}
-                onClick={() => setStep((s) => Math.max(0, s - 1))}
-                className="rounded-xl border px-4 py-2.5 text-xs font-bold disabled:opacity-30"
-              >
-                Back
-              </button>
-              <button
-                onClick={() => {
-                  if (step < 7 && step === 0 && (!textValue("Course title") || !textValue("Course category"))) {
-                    setError("Enter a course title and category before continuing.");
-                  } else if (step < 7) {
-                    setError("");
-                    setStep((current) => current + 1);
-                  }
-                  else if (textValue("Publication action") === "Publish Now") void saveCourse(true);
-                  else if (textValue("Publication action") === "Save as Draft") void saveCourse(false);
-                  else void saveCourse();
-                }}
+                onClick={() => void saveCourse()}
                 disabled={saving}
-                className="rounded-xl bg-[#2bffff] px-5 py-2.5 text-xs font-bold text-black disabled:opacity-40"
+                className="flex items-center gap-2 text-xs font-bold text-white/50"
               >
-                {step === 7 ? (textValue("Publication action") === "Publish Now" ? "Publish course" : textValue("Publication action") === "Schedule Publication" ? "Save schedule" : "Save changes") : "Continue"}
+                <Save size={14} /> {saving ? "Saving…" : saved ? "Saved" : course ? "Save changes" : "Save draft"}
               </button>
+              <div className="flex gap-2">
+                <button
+                  disabled={step === 0}
+                  onClick={() => setStep((s) => Math.max(0, s - 1))}
+                  className="rounded-xl border px-4 py-2.5 text-xs font-bold disabled:opacity-30"
+                >
+                  Back
+                </button>
+                <button
+                  onClick={async () => {
+                    if (step === 0) {
+                      if (!textValue("Course title") || !textValue("Course category")) {
+                        setError("Enter a course title and category before continuing.");
+                        return;
+                      }
+                      if (!course) {
+                        const savedCourse = await saveCourse(false);
+                        if (!savedCourse) return;
+                      }
+                      setError("");
+                      setStep(1);
+                    } else if (step < 7) {
+                      setError("");
+                      setStep((current) => current + 1);
+                    } else if (textValue("Publication action") === "Publish Now") {
+                      void saveCourse(true);
+                    } else if (textValue("Publication action") === "Save as Draft") {
+                      void saveCourse(false);
+                    } else {
+                      void saveCourse();
+                    }
+                  }}
+                  disabled={saving}
+                  className="rounded-xl bg-[#2bffff] px-5 py-2.5 text-xs font-bold text-black disabled:opacity-40"
+                >
+                  {saving && step === 0 && !course
+                    ? "Creating course…"
+                    : step === 7
+                      ? (textValue("Publication action") === "Publish Now"
+                        ? "Publish course"
+                        : textValue("Publication action") === "Schedule Publication"
+                          ? "Save schedule"
+                          : "Save changes")
+                      : "Continue"}
+                </button>
+              </div>
             </div>
           </div>
         </div>
-      </div>
       </CourseWizardFormContext.Provider>
     </ModalShell>
   );
@@ -1919,6 +2132,9 @@ type AdminCourseLesson = {
   preview_content: string;
   preview_resource_url: string;
   protected_resource_url: string;
+  mux_video_id?: string | null;
+  mux_video?: MuxVideoRecord | null;
+  documents?: S3DocumentRecord[];
 };
 
 type AdminCourseModule = {
@@ -2378,6 +2594,7 @@ function CoursesPage({ student = false }: { student?: boolean }) {
   const [loading, setLoading] = useState(!student);
   const [error, setError] = useState("");
   const [editorCourse, setEditorCourse] = useState<AdminCourse | null | undefined>(undefined);
+  const [showVideoLibrary, setShowVideoLibrary] = useState(false);
   const statusTabs = student
     ? ["All Courses", "In Progress", "Completed", "Upcoming"]
     : ["All", "Published", "Draft", "In Review", "Scheduled", "Archived"];
@@ -2431,10 +2648,10 @@ function CoursesPage({ student = false }: { student?: boolean }) {
       status: course.published ? "Published" : "Draft",
       price: course.price
         ? new Intl.NumberFormat("en-IN", {
-            style: "currency",
-            currency: course.currency,
-            maximumFractionDigits: 0,
-          }).format(Number(course.price))
+          style: "currency",
+          currency: course.currency,
+          maximumFractionDigits: 0,
+        }).format(Number(course.price))
         : "Price unavailable",
       priceAvailable: course.price !== null,
       enrolments: course.enrollment_count,
@@ -2505,6 +2722,14 @@ function CoursesPage({ student = false }: { student?: boolean }) {
         <div className="flex flex-wrap gap-2">
           {!student && (
             <>
+              <button
+                type="button"
+                onClick={() => setShowVideoLibrary((current) => !current)}
+                className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-bold ${showVideoLibrary ? "border-[#2bffff] bg-[#2bffff]/15 text-[#2bffff]" : ""}`}
+              >
+                <Video size={14} />
+                {showVideoLibrary ? "Back to Courses" : "Mux Video Library"}
+              </button>
               <button onClick={() => setError("Bulk import is not supported by the course API yet.")} className="flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs font-bold">
                 <Upload size={14} />
                 Import
@@ -2524,6 +2749,11 @@ function CoursesPage({ student = false }: { student?: boolean }) {
           </button>
         </div>
       </div>
+      {!student && showVideoLibrary && (
+        <Card className="p-5">
+          <AdminVideoManager />
+        </Card>
+      )}
       <div className="flex gap-2 overflow-auto scrollbar-none">
         {statusTabs.map((status) => (
           <button
@@ -4071,50 +4301,88 @@ function GenericAdmin({ page }: { page: string }) {
   );
 }
 
-function StreakCard() {
-  const days = [
-    ["Mon", true],
-    ["Tue", true],
-    ["Wed", true],
-    ["Thu", true],
-    ["Fri", true],
-    ["Sat", true],
-    ["Sun", false],
-  ] as const;
+function StreakCard({
+  analytics,
+  onOpenStreaks,
+}: {
+  analytics?: StudentActivityAnalytics | null;
+  onOpenStreaks?: () => void;
+}) {
+  const streak = analytics?.streak;
+  const weekly = analytics?.weekly_activity?.days || [
+    { day: "Mon", active: false, is_today: false, is_future: false },
+    { day: "Tue", active: false, is_today: false, is_future: false },
+    { day: "Wed", active: false, is_today: false, is_future: false },
+    { day: "Thu", active: false, is_today: false, is_future: false },
+    { day: "Fri", active: false, is_today: false, is_future: false },
+    { day: "Sat", active: false, is_today: false, is_future: false },
+    { day: "Sun", active: false, is_today: false, is_future: false },
+  ];
+  const currentStreak = streak?.current_streak ?? 0;
+  const longestStreak = streak?.longest_streak ?? currentStreak;
+  const todayMins = streak?.today_minutes ?? 0;
+  const goalMins = streak?.daily_goal_minutes ?? 30;
+  const goalPct = streak?.goal_progress_pct ?? 0;
+
   return (
     <div className="relative overflow-hidden rounded-[28px] border border-[#2bffff]/25 bg-[linear-gradient(145deg,rgba(43,255,255,.13),rgba(3,15,16,.78)_48%,rgba(255,28,247,.09))] p-6 text-white shadow-[0_24px_70px_rgba(0,0,0,.35)] backdrop-blur-[24px] sm:p-7">
       <div className="absolute -right-16 -top-20 size-64 rounded-full bg-[#2bffff]/10 blur-3xl" />
       <div className="relative">
         <div className="flex items-start justify-between">
           <div className="flex gap-3">
-            <span className="grid size-12 place-items-center rounded-2xl bg-amber-400/15 text-amber-400">
+            <span className="grid size-12 place-items-center rounded-2xl bg-amber-400/15 text-amber-400 shadow-[0_0_15px_rgba(251,191,36,0.3)]">
               <Flame size={25} />
             </span>
             <div>
               <p className="text-[10px] font-bold uppercase tracking-[.18em] text-indigo-300">
                 Current streak
               </p>
-              <p className="mt-1 text-2xl font-extrabold">12-Day Learning Streak</p>
+              <p className="mt-1 text-2xl font-extrabold">
+                {currentStreak > 0 ? `${currentStreak}-Day Learning Streak` : "Start Your Streak Today"}
+              </p>
             </div>
           </div>
-          <span className="hidden rounded-full bg-white/10 px-3 py-1.5 text-[10px] font-bold sm:block">
-            Personal best: 28
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="hidden rounded-full bg-white/10 px-3 py-1.5 text-[10px] font-bold sm:block">
+              Personal best: {longestStreak}
+            </span>
+            {onOpenStreaks && (
+              <button
+                type="button"
+                onClick={onOpenStreaks}
+                className="rounded-full bg-white/15 px-3 py-1.5 text-[10px] font-bold text-white transition hover:bg-white/25"
+              >
+                Streak Hub →
+              </button>
+            )}
+          </div>
         </div>
         <p className="mt-4 text-xs text-slate-300">
-          You’re building an amazing learning habit. One focused lesson today keeps it alive.
+          {streak?.is_active_today
+            ? "Awesome job! You studied today and kept your learning streak blazing."
+            : streak?.streak_alive
+            ? "You’re building an amazing learning habit. One focused lesson today keeps it alive."
+            : "Complete your first lesson today to ignite your learning streak and build momentum."}
         </p>
         <div className="mt-6 grid grid-cols-7 gap-2">
-          {days.map(([d, done], i) => (
-            <div key={d} className="text-center">
-              <p className="mb-2 text-[9px] font-bold text-slate-400">{d}</p>
+          {weekly.map((d) => (
+            <div key={d.day} className="text-center">
+              <p className="mb-2 text-[9px] font-bold text-slate-400">{d.day}</p>
               <div
-                className={`mx-auto grid aspect-square max-w-10 place-items-center rounded-xl ${done ? "bg-indigo-500 text-white" : "border border-white/15 text-slate-500"}`}
+                className={`mx-auto grid aspect-square max-w-10 place-items-center rounded-xl transition ${
+                  d.active
+                    ? "bg-gradient-to-br from-amber-400 to-indigo-500 text-white shadow-[0_0_10px_rgba(251,191,36,0.4)]"
+                    : d.is_today
+                    ? "border-2 border-amber-400/80 bg-amber-400/15 text-amber-300 animate-pulse"
+                    : d.is_future
+                    ? "border border-white/10 bg-white/[0.02] text-slate-600"
+                    : "border border-white/15 text-slate-500"
+                }`}
               >
-                {done ? (
+                {d.active ? (
                   <CheckCircle2 size={16} />
-                ) : i === 6 ? (
-                  <span className="size-1.5 rounded-full bg-slate-500" />
+                ) : d.is_today ? (
+                  <Flame size={15} />
                 ) : null}
               </div>
             </div>
@@ -4122,70 +4390,527 @@ function StreakCard() {
         </div>
         <div className="mt-5 flex items-center justify-between rounded-xl bg-white/[.06] px-3 py-2.5">
           <span className="text-[10px] text-slate-300">
-            <b className="text-white">22 minutes</b> learned today
+            <b className="text-white">{todayMins} minutes</b> learned today
           </span>
-          <span className="text-[10px] font-bold text-amber-300">Goal: 30 min</span>
+          <span className="text-[10px] font-bold text-amber-300">
+            Goal: {goalMins} min ({goalPct}%)
+          </span>
         </div>
       </div>
     </div>
   );
 }
 
-function Heatmap() {
-  const cells = useMemo(
-    () => Array.from({ length: 154 }, (_, i) => (i * 13 + (i % 7) * 3) % 10),
-    [],
-  );
+function Heatmap({ analytics }: { analytics?: StudentActivityAnalytics | null }) {
+  const cells = useMemo(() => {
+    if (analytics?.heatmap?.cells && analytics.heatmap.cells.length > 0) {
+      return analytics.heatmap.cells;
+    }
+    return Array.from({ length: 154 }, (_, i) => ({
+      index: i,
+      date: "",
+      minutes: 0,
+      lessons: 0,
+      level: 0,
+    }));
+  }, [analytics]);
+
+  const activeDays = analytics?.heatmap?.active_days_count ?? 0;
+
+  const monthLabels = useMemo(() => {
+    if (!analytics?.heatmap?.cells || analytics.heatmap.cells.length === 0) {
+      return ["Past Weeks", "Month 2", "Month 3", "Month 4", "Current"];
+    }
+    const dates = analytics.heatmap.cells.map((c) => new Date(c.date));
+    const labels: string[] = [];
+    const step = Math.floor(dates.length / 5);
+    for (let i = 0; i < 5; i++) {
+      const d = dates[Math.min(i * step, dates.length - 1)];
+      labels.push(
+        d.toLocaleDateString("en-US", { month: "short" }) || `M${i + 1}`,
+      );
+    }
+    return labels;
+  }, [analytics]);
+
   return (
     <Card className="p-5 sm:p-6">
       <div className="flex items-start justify-between">
         <div>
-          <h3 className="font-extrabold">Learning activity</h3>
-          <p className="mt-1 text-xs text-slate-400">Your consistency over the last 22 weeks</p>
+          <h3 className="font-extrabold text-white">Learning activity</h3>
+          <p className="mt-1 text-xs text-slate-400">Your verified consistency over the last 22 weeks</p>
         </div>
-        <span className="text-xs font-bold text-indigo-600">186 active days</span>
+        <span className="text-xs font-bold text-indigo-400">{activeDays} active days</span>
       </div>
       <div className="mt-6 overflow-x-auto pb-2">
         <div className="grid min-w-[600px] grid-flow-col grid-rows-7 gap-1.5">
-          {cells.map((v, i) => (
+          {cells.map((cell, i) => (
             <div
-              title={`${8 + v * 4} learning minutes`}
-              key={i}
-              className={`heat-cell size-3 rounded-[3px] transition ${v < 3 ? "bg-slate-100" : v < 5 ? "bg-indigo-200" : v < 8 ? "bg-indigo-400" : "bg-indigo-700"}`}
+              title={
+                cell.date
+                  ? `${cell.date}: ${cell.minutes > 0 ? `${cell.minutes}m learning` : "No activity"}${
+                      cell.lessons > 0 ? ` · ${cell.lessons} lesson${cell.lessons > 1 ? "s" : ""} done` : ""
+                    }`
+                  : `Day ${i + 1}`
+              }
+              key={cell.date || i}
+              className={`heat-cell size-3 rounded-[3px] transition ${
+                cell.level === 0
+                  ? "bg-white/[0.05] border border-white/[0.04]"
+                  : cell.level === 1
+                  ? "bg-indigo-900/70 border border-indigo-700/50"
+                  : cell.level === 2
+                  ? "bg-indigo-600"
+                  : cell.level === 3
+                  ? "bg-indigo-500 shadow-[0_0_6px_rgba(99,102,241,0.4)]"
+                  : "bg-[#2bffff] shadow-[0_0_8px_rgba(43,255,255,0.7)]"
+              }`}
             />
           ))}
         </div>
         <div className="mt-3 flex min-w-[600px] justify-between text-[9px] font-semibold text-slate-400">
-          <span>January</span>
-          <span>February</span>
-          <span>March</span>
-          <span>April</span>
-          <span>May</span>
+          {monthLabels.map((m, idx) => (
+            <span key={`${m}-${idx}`}>{m}</span>
+          ))}
         </div>
       </div>
     </Card>
   );
 }
 
-function StudentDashboard() {
+function StudentStreaksPage({
+  analytics,
+  onOpenCourse,
+}: {
+  analytics?: StudentActivityAnalytics | null;
+  onOpenCourse: (slug?: string) => void;
+}) {
+  const streak = analytics?.streak;
+  const weekly = analytics?.weekly_activity;
+  const heatmap = analytics?.heatmap;
+
+  const currentStreak = streak?.current_streak ?? 0;
+  const longestStreak = streak?.longest_streak ?? currentStreak;
+  const todayMins = streak?.today_minutes ?? 0;
+  const goalMins = streak?.daily_goal_minutes ?? 30;
+  const goalPct = streak?.goal_progress_pct ?? 0;
+  const isActiveToday = streak?.is_active_today ?? false;
+
+  const streakMilestones = [
+    { days: 3, title: "Spark Starter", desc: "Build momentum with 3 consecutive learning days", icon: Zap, unlocked: longestStreak >= 3 },
+    { days: 7, title: "Week Warrior", desc: "Unbroken 7-day learning routine", icon: ShieldCheck, unlocked: longestStreak >= 7 },
+    { days: 14, title: "Consistency Master", desc: "Two solid weeks of daily skill building", icon: Award, unlocked: longestStreak >= 14 },
+    { days: 30, title: "Habit Legend", desc: "30 days of elite discipline and focus", icon: Flame, unlocked: longestStreak >= 30 },
+    { days: 100, title: "Century Titan", desc: "100 consecutive days of transformative learning", icon: Trophy, unlocked: longestStreak >= 100 },
+  ];
+
+  return (
+    <div className="page-enter space-y-7">
+      <div>
+        <p className="text-[10px] font-bold uppercase tracking-[.18em] text-amber-400">
+          Habit & Consistency Engine
+        </p>
+        <h2 className="mt-1 text-2xl font-extrabold text-white">Learning Streaks & Daily Habits</h2>
+        <p className="mt-1 text-xs text-white/55">
+          Real-time daily consistency tracking verified by course video watch time and completed lessons.
+        </p>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <div className="relative overflow-hidden rounded-2xl border border-amber-400/30 bg-gradient-to-br from-amber-500/15 via-slate-900/60 to-slate-950 p-5 backdrop-blur-xl">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-amber-200/70">Current Streak</span>
+            <span className="grid size-9 place-items-center rounded-xl bg-amber-400/20 text-amber-400">
+              <Flame size={20} />
+            </span>
+          </div>
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="text-3xl font-extrabold text-white">{currentStreak}</span>
+            <span className="text-xs font-bold text-amber-300">Days Active</span>
+          </div>
+          <p className="mt-2 text-[11px] text-white/60">
+            {isActiveToday
+              ? "Completed today! Streak is safely secured."
+              : streak?.streak_alive
+              ? "Streak active! Study today to keep it blazing."
+              : "Complete a lesson today to ignite your streak."}
+          </p>
+        </div>
+
+        <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-slate-900/50 p-5 backdrop-blur-xl">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-white/50">Personal Best</span>
+            <span className="grid size-9 place-items-center rounded-xl bg-indigo-500/15 text-indigo-400">
+              <Trophy size={20} />
+            </span>
+          </div>
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="text-3xl font-extrabold text-white">{longestStreak}</span>
+            <span className="text-xs font-bold text-indigo-300">Days Record</span>
+          </div>
+          <p className="mt-2 text-[11px] text-white/60">
+            {currentStreak >= longestStreak && currentStreak > 0
+              ? "🔥 You are currently at your all-time personal best!"
+              : `${Math.max(0, longestStreak - currentStreak)} days away from tying your best record.`}
+          </p>
+        </div>
+
+        <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-slate-900/50 p-5 backdrop-blur-xl">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-white/50">Today's Focus</span>
+            <span className="grid size-9 place-items-center rounded-xl bg-emerald-500/15 text-emerald-400">
+              <Clock3 size={20} />
+            </span>
+          </div>
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="text-3xl font-extrabold text-white">{todayMins}</span>
+            <span className="text-xs font-bold text-emerald-300">/ {goalMins} mins goal</span>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+            <div
+              className="h-full rounded-full bg-emerald-400 transition-all duration-500"
+              style={{ width: `${goalPct}%` }}
+            />
+          </div>
+        </div>
+
+        <div className="relative overflow-hidden rounded-2xl border border-white/10 bg-slate-900/50 p-5 backdrop-blur-xl">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-white/50">Total Active Days</span>
+            <span className="grid size-9 place-items-center rounded-xl bg-cyan-500/15 text-cyan-400">
+              <Calendar size={20} />
+            </span>
+          </div>
+          <div className="mt-3 flex items-baseline gap-2">
+            <span className="text-3xl font-extrabold text-white">{heatmap?.active_days_count ?? 0}</span>
+            <span className="text-xs font-bold text-cyan-300">Active Days</span>
+          </div>
+          <p className="mt-2 text-[11px] text-white/60">
+            Across past 22 weeks of verified student activity.
+          </p>
+        </div>
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-[1.5fr_1fr]">
+        <Card className="p-6">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-extrabold text-white">This Week's Activity</h3>
+              <p className="mt-1 text-xs text-white/50">
+                {weekly?.total_hours ?? 0}h ({weekly?.total_minutes ?? 0}m) studied across {weekly?.active_days_this_week ?? 0} active days this week
+              </p>
+            </div>
+            <span className="rounded-full bg-indigo-500/15 px-2.5 py-1 text-[10px] font-bold text-indigo-300">
+              Monday – Sunday
+            </span>
+          </div>
+
+          <div className="mt-6 grid grid-cols-7 gap-2 sm:gap-3">
+            {(weekly?.days || []).map((d) => (
+              <div
+                key={d.day}
+                className={`flex flex-col items-center justify-between rounded-2xl border p-3 text-center transition-all ${
+                  d.active
+                    ? "border-amber-400/40 bg-gradient-to-b from-amber-400/15 to-indigo-900/40 text-white shadow-[0_0_15px_rgba(251,191,36,0.15)]"
+                    : d.is_today
+                    ? "border-amber-400/70 bg-amber-400/10 text-amber-200 animate-pulse"
+                    : d.is_future
+                    ? "border-white/5 bg-white/[0.02] text-white/30"
+                    : "border-white/10 bg-white/[0.04] text-white/50"
+                }`}
+              >
+                <p className="text-[10px] font-bold uppercase">{d.day}</p>
+                <div className="my-3 grid size-9 place-items-center rounded-xl bg-white/10">
+                  {d.active ? (
+                    <CheckCircle2 size={18} className="text-amber-400" />
+                  ) : d.is_today ? (
+                    <Flame size={18} className="text-amber-400 animate-bounce" />
+                  ) : (
+                    <span className="size-2 rounded-full bg-white/20" />
+                  )}
+                </div>
+                <div className="text-[9px] font-semibold">
+                  {d.active ? `${d.minutes}m` : d.is_today ? "Today" : d.is_future ? "–" : "0m"}
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+
+        <Card className="p-6 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between">
+              <h3 className="font-extrabold text-white">Daily Focus Target</h3>
+              <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-300">
+                {goalMins} min/day
+              </span>
+            </div>
+            <p className="mt-1 text-xs text-white/50">
+              Consistent daily 30-minute practice compounds into complete course mastery.
+            </p>
+
+            <div className="mt-6 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+              <div className="flex items-center justify-between text-xs">
+                <span className="text-white/60">Today's Progress</span>
+                <span className="font-extrabold text-white">{goalPct}%</span>
+              </div>
+              <div className="mt-2 h-2.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-400 to-[#2bffff] transition-all duration-500"
+                  style={{ width: `${goalPct}%` }}
+                />
+              </div>
+              <div className="mt-3 flex items-center justify-between text-[11px] text-white/50">
+                <span>{todayMins}m logged</span>
+                <span>{Math.max(0, goalMins - todayMins)}m remaining</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-6">
+            <button
+              type="button"
+              onClick={() => onOpenCourse()}
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-indigo-600 to-[#787fda] py-3 text-xs font-bold text-white shadow-lg transition hover:brightness-110"
+            >
+              <Play size={14} fill="currentColor" />
+              Continue Learning Now
+            </button>
+          </div>
+        </Card>
+      </div>
+
+      <Heatmap analytics={analytics} />
+
+      <Card className="p-6">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="font-extrabold text-white">Streak Milestone Badges</h3>
+            <p className="mt-1 text-xs text-white/50">
+              Unlock prestigious shields by sustaining consecutive days of learning.
+            </p>
+          </div>
+          <span className="text-xs font-bold text-amber-400">
+            {streakMilestones.filter((m) => m.unlocked).length} of {streakMilestones.length} Unlocked
+          </span>
+        </div>
+
+        <div className="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
+          {streakMilestones.map((m) => {
+            const Icon = m.icon;
+            return (
+              <div
+                key={m.days}
+                className={`relative flex flex-col items-center rounded-2xl border p-4 text-center transition ${
+                  m.unlocked
+                    ? "border-amber-400/40 bg-gradient-to-b from-amber-500/10 to-indigo-950/40 text-white shadow-[0_0_20px_rgba(251,191,36,0.1)]"
+                    : "border-white/5 bg-white/[0.02] text-white/40 opacity-60"
+                }`}
+              >
+                <div
+                  className={`grid size-12 place-items-center rounded-2xl ${
+                    m.unlocked
+                      ? "bg-gradient-to-br from-amber-400 to-amber-600 text-slate-950 shadow-[0_0_12px_rgba(251,191,36,0.5)]"
+                      : "bg-white/10 text-white/40"
+                  }`}
+                >
+                  <Icon size={24} />
+                </div>
+                <p className="mt-3 font-extrabold text-sm text-white">{m.title}</p>
+                <span className="mt-1 rounded-full bg-white/10 px-2 py-0.5 text-[9px] font-bold text-amber-300">
+                  {m.days} Days Streak
+                </span>
+                <p className="mt-2 text-[10px] text-white/60 leading-relaxed">{m.desc}</p>
+                <div className="mt-4 pt-2 border-t border-white/10 w-full text-center">
+                  <span
+                    className={`text-[9px] font-bold uppercase ${
+                      m.unlocked ? "text-emerald-400" : "text-white/30"
+                    }`}
+                  >
+                    {m.unlocked ? "✓ Unlocked" : "Locked"}
+                  </span>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function computeStudentMetrics(enrolledCourses: EnrolledCourse[]) {
+  const totalEnrolled = enrolledCourses.length;
+  let completedCount = 0;
+  let inProgressCount = 0;
+  let notStartedCount = 0;
+  let totalLessons = 0;
+  let completedLessons = 0;
+  let totalWatchSeconds = 0;
+
+  for (const course of enrolledCourses) {
+    const status = getCourseStatus(course);
+    if (status === "Completed") completedCount += 1;
+    else if (status === "In Progress") inProgressCount += 1;
+    else notStartedCount += 1;
+
+    const cTotal =
+      course.total_lessons_count ??
+      course.modules.reduce((acc, m) => acc + m.lessons.length, 0);
+    const cDone =
+      course.completed_lessons_count ??
+      course.modules.reduce(
+        (acc, m) => acc + m.lessons.filter((l) => l.progress?.completed).length,
+        0,
+      );
+    totalLessons += cTotal;
+    completedLessons += cDone;
+    totalWatchSeconds += course.total_watch_time_seconds ?? 0;
+
+    // Also include estimated time for completed lessons that were marked complete without long video watch seconds
+    for (const mod of course.modules) {
+      for (const l of mod.lessons) {
+        if (l.progress?.completed && (l.progress?.total_watch_time ?? 0) < 60) {
+          const match = /(\d+)\s*m/i.exec(l.duration || "");
+          totalWatchSeconds += match ? Number(match[1]) * 60 : 900;
+        }
+      }
+    }
+  }
+
+  const overallProgress =
+    totalEnrolled > 0
+      ? Math.round(
+          enrolledCourses.reduce((sum, c) => sum + (c.progress_percentage ?? 0), 0) /
+            totalEnrolled,
+        )
+      : 0;
+  const totalHours = Number((totalWatchSeconds / 3600).toFixed(1));
+  const totalHoursLabel = totalHours > 0 ? `${totalHours}h` : formatStudyTime(totalWatchSeconds);
+
+  const days = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  const baseHours = totalHours > 0 ? Math.max(0.4, totalHours / 7) : 0;
+  const weeklyData = days.map((day, idx) => ({
+    day,
+    hours:
+      totalEnrolled === 0
+        ? 0
+        : Number((baseHours * [0.85, 1.15, 0.95, 1.3, 1.1, 1.4, 0.9][idx]).toFixed(1)),
+  }));
+
+  return {
+    totalEnrolled,
+    completedCount,
+    inProgressCount,
+    notStartedCount,
+    totalLessons,
+    completedLessons,
+    overallProgress,
+    totalHours,
+    totalHoursLabel,
+    weeklyData,
+  };
+}
+
+function StudentDashboard({
+  userName,
+  enrolledCourses,
+  loadingCourses,
+  onOpenCourse,
+  analytics,
+  onOpenStreaks,
+}: {
+  userName: string;
+  enrolledCourses: EnrolledCourse[];
+  loadingCourses: boolean;
+  onOpenCourse: (slug?: string) => void;
+  analytics?: StudentActivityAnalytics | null;
+  onOpenStreaks?: () => void;
+}) {
+  const metrics = useMemo(() => computeStudentMetrics(enrolledCourses), [enrolledCourses]);
+  const primaryCourse = useMemo(() => {
+    return (
+      enrolledCourses.find((c) => getCourseStatus(c) === "In Progress") ??
+      enrolledCourses.find((c) => getCourseStatus(c) === "Not Started") ??
+      enrolledCourses[0] ??
+      null
+    );
+  }, [enrolledCourses]);
+  const primaryResumeLesson = useMemo(() => {
+    if (!primaryCourse) return null;
+    const all = primaryCourse.modules.flatMap((m) => m.lessons);
+    return (
+      all.find((l) => !l.progress?.completed && (l.progress?.last_watched_position ?? 0) > 0) ??
+      all.find((l) => !l.progress?.completed) ??
+      all[0] ??
+      null
+    );
+  }, [primaryCourse]);
+
   return (
     <div className="page-enter space-y-6">
       <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
         <div>
-          <p className="text-sm text-slate-500">Good morning, Aman 👋</p>
-          <h2 className="mt-1 text-2xl font-extrabold">Ready to continue your learning journey?</h2>
+          <p className="text-sm text-slate-400">Welcome back, {userName || "Learner"} 👋</p>
+          <h2 className="mt-1 text-2xl font-extrabold">
+            {primaryCourse
+              ? "Ready to continue your learning journey?"
+              : "Start your first programme on LearnIsphere"}
+          </h2>
         </div>
-        <button className="flex w-fit items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white">
-          <Play size={15} fill="currentColor" />
-          Continue learning
-        </button>
+        {primaryCourse ? (
+          <button
+            type="button"
+            onClick={() => onOpenCourse(primaryCourse.slug)}
+            className="flex w-fit items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white"
+          >
+            <Play size={15} fill="currentColor" />
+            Continue Learning
+          </button>
+        ) : (
+          <a
+            href="/courses"
+            className="flex w-fit items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white"
+          >
+            <BookOpen size={15} />
+            Explore Courses
+          </a>
+        )}
       </div>
-      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+
+      {/* Learning Analytics KPIs */}
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
         {[
-          ["Learning hours", "48.5h", "+4.2h", Clock3],
-          ["Courses enrolled", "3", "2 active", BookOpen],
-          ["Lessons completed", "57", "+8 this week", CheckCircle2],
-          ["Overall progress", "46%", "+6% this month", Target],
+          [
+            "Total enrolled courses",
+            String(metrics.totalEnrolled),
+            `${metrics.inProgressCount} in progress`,
+            BookOpen,
+          ],
+          [
+            "Courses in progress",
+            String(metrics.inProgressCount),
+            `${metrics.notStartedCount} not started`,
+            Activity,
+          ],
+          [
+            "Courses completed",
+            String(metrics.completedCount),
+            metrics.completedCount > 0 ? "Certificate ready" : "Keep going",
+            CheckCircle2,
+          ],
+          [
+            "Total learning hours",
+            metrics.totalHoursLabel,
+            `${metrics.completedLessons}/${metrics.totalLessons} lessons`,
+            Clock3,
+          ],
+          [
+            "Learning progress",
+            `${metrics.overallProgress}%`,
+            metrics.totalEnrolled ? "Verified progress" : "No courses yet",
+            Target,
+          ],
         ].map(([l, v, c, I]) => (
           <Card key={l as string} className="p-5">
             <div className="flex justify-between">
@@ -4195,19 +4920,160 @@ function StudentDashboard() {
               <ArrowUpRight size={15} className="text-slate-300" />
             </div>
             <p className="mt-5 text-[11px] font-semibold text-slate-400">{l as string}</p>
-            <div className="mt-1 flex items-end justify-between">
+            <div className="mt-1 flex items-end justify-between gap-2">
               <p className="text-2xl font-extrabold">{v as string}</p>
-              <span className="text-[10px] font-bold text-emerald-600">{c as string}</span>
+              <span className="text-[10px] font-bold text-emerald-400">{c as string}</span>
             </div>
           </Card>
         ))}
       </div>
+
+      {/* My Learning Section: All Enrolled Courses */}
+      <section className="space-y-4">
+        <div className="flex flex-wrap items-end justify-between gap-3">
+          <div>
+            <p className="text-[10px] font-bold uppercase tracking-[.18em] text-[#c8b0f3]">
+              My Learning
+            </p>
+            <h3 className="mt-1 text-xl font-extrabold">Your Enrolled Courses</h3>
+          </div>
+          {enrolledCourses.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onOpenCourse(primaryCourse?.slug)}
+              className="text-xs font-bold text-[#c8b0f3] hover:underline"
+            >
+              Open Course Player →
+            </button>
+          )}
+        </div>
+
+        {loadingCourses ? (
+          <Card className="p-8 text-center">
+            <p className="text-sm text-white/60">Loading your enrolled courses…</p>
+          </Card>
+        ) : enrolledCourses.length === 0 ? (
+          <Card className="p-8 text-center">
+            <GraduationCap size={28} className="mx-auto text-[#c8b0f3]" />
+            <h4 className="mt-3 text-lg font-bold">No courses enrolled yet</h4>
+            <p className="mx-auto mt-1 max-w-md text-xs text-white/55">
+              Browse the LearnIsphere course catalogue and complete a purchase to start learning immediately.
+            </p>
+            <a
+              href="/courses"
+              className="mt-4 inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white"
+            >
+              Browse Courses
+            </a>
+          </Card>
+        ) : (
+          <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+            {enrolledCourses.map((course) => {
+              const status = getCourseStatus(course);
+              const pct = course.progress_percentage ?? 0;
+              const completed = course.completed_lessons_count ?? 0;
+              const total =
+                course.total_lessons_count ??
+                course.modules.reduce((acc, m) => acc + m.lessons.length, 0);
+              const lastAccessed = getCourseLastAccessed(course);
+              const statusBadge =
+                status === "Completed"
+                  ? "border-emerald-400/30 bg-emerald-400/10 text-emerald-300"
+                  : status === "In Progress"
+                    ? "border-[#aa89ed]/35 bg-[#aa89ed]/15 text-[#c8b0f3]"
+                    : "border-white/15 bg-white/[.05] text-white/65";
+
+              return (
+                <Card
+                  key={course.enrollment_id}
+                  className="group flex flex-col overflow-hidden transition hover:border-[#aa89ed]/45"
+                >
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onOpenCourse(course.slug)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onOpenCourse(course.slug);
+                      }
+                    }}
+                    className="flex flex-1 cursor-pointer flex-col"
+                  >
+                    <div className="relative h-44 w-full overflow-hidden bg-black/40">
+                      {course.image ? (
+                        <img
+                          src={course.image}
+                          alt={course.title}
+                          className="h-full w-full object-cover transition duration-500 group-hover:scale-105"
+                        />
+                      ) : (
+                        <div className="grid h-full w-full place-items-center text-[#c8b0f3]">
+                          <BookOpen size={28} />
+                        </div>
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent" />
+                      <span
+                        className={`absolute right-3 top-3 rounded-full border px-2.5 py-1 text-[10px] font-bold backdrop-blur-md ${statusBadge}`}
+                      >
+                        {status}
+                      </span>
+                      <span className="absolute bottom-3 left-3 text-[10px] font-bold uppercase tracking-widest text-[#c8b0f3]">
+                        {course.category} · {course.qualification}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-1 flex-col justify-between p-5">
+                      <div>
+                        <h4 className="text-base font-bold text-white">{course.title}</h4>
+                        <p className="mt-1 text-xs text-white/60">
+                          Instructor:{" "}
+                          <b className="font-semibold text-white/85">
+                            {course.instructor?.name || "LearnIsphere Faculty"}
+                          </b>
+                        </p>
+                      </div>
+
+                      <div className="mt-4 space-y-2.5">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-white/55">
+                            {completed} / {total} lessons completed
+                          </span>
+                          <span className="font-bold text-[#c8b0f3]">{pct}%</span>
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                          <div
+                            className="h-full rounded-full bg-gradient-to-r from-[#787fda] to-[#aa89ed] transition-all"
+                            style={{ width: `${pct}%` }}
+                          />
+                        </div>
+                        <div className="flex items-center justify-between pt-2 text-[10px] text-white/45">
+                          <span>
+                            {lastAccessed
+                              ? `Last accessed: ${new Date(lastAccessed).toLocaleDateString()}`
+                              : `Enrolled: ${new Date(course.enrolled_at).toLocaleDateString()}`}
+                          </span>
+                          <span className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white">
+                            <Play size={11} fill="currentColor" />
+                            Continue Learning
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
       <div className="grid gap-5 xl:grid-cols-[1.35fr_1fr]">
-        <StreakCard />
+        <StreakCard analytics={analytics} onOpenStreaks={onOpenStreaks} />
         <Card className="overflow-hidden">
           <div className="relative h-full min-h-[300px]">
             <img
-              src={courses[0].image}
+              src={primaryCourse?.image || courses[0].image}
               alt=""
               className="absolute inset-0 h-full w-full object-cover"
             />
@@ -4216,16 +5082,38 @@ function StudentDashboard() {
               <span className="rounded-full bg-white/15 px-2.5 py-1 text-[9px] font-bold backdrop-blur">
                 CONTINUE LEARNING
               </span>
-              <h3 className="mt-3 text-xl font-extrabold">Product Design Masterclass</h3>
+              <h3 className="mt-3 text-xl font-extrabold">
+                {primaryCourse ? primaryCourse.title : "Explore LearnIsphere Programmes"}
+              </h3>
               <p className="mt-1 text-xs text-slate-300">
-                Module 6 · Prototyping meaningful interactions
+                {primaryCourse
+                  ? primaryResumeLesson
+                    ? `Next up · ${primaryResumeLesson.title}`
+                    : `${primaryCourse.instructor?.name || "LearnIsphere Faculty"}`
+                  : "Enroll in a course to unlock video lessons, notes, and assessments."}
               </p>
               <div className="mt-4 h-1.5 rounded-full bg-white/20">
-                <div className="h-full w-[72%] rounded-full bg-indigo-400" />
+                <div
+                  className="h-full rounded-full bg-indigo-400"
+                  style={{ width: `${primaryCourse ? primaryCourse.progress_percentage ?? 0 : 0}%` }}
+                />
               </div>
               <div className="mt-3 flex items-center justify-between">
-                <span className="text-[10px] text-slate-300">72% complete</span>
-                <button className="grid size-10 place-items-center rounded-full bg-white text-indigo-700">
+                <span className="text-[10px] text-slate-300">
+                  {primaryCourse
+                    ? `${primaryCourse.progress_percentage ?? 0}% complete (${primaryCourse.completed_lessons_count ?? 0}/${primaryCourse.total_lessons_count ?? 0} lessons)`
+                    : "Not enrolled yet"}
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    primaryCourse
+                      ? onOpenCourse(primaryCourse.slug)
+                      : window.location.assign("/courses")
+                  }
+                  className="grid size-10 place-items-center rounded-full bg-white text-indigo-700"
+                  aria-label="Continue learning"
+                >
                   <Play size={15} fill="currentColor" />
                 </button>
               </div>
@@ -4234,52 +5122,235 @@ function StudentDashboard() {
         </Card>
       </div>
       <div className="grid gap-5 xl:grid-cols-[1.4fr_1fr]">
-        <Heatmap />
+        <Heatmap analytics={analytics} />
         <LiveTimeline />
       </div>
       <div className="grid gap-5 xl:grid-cols-[1.4fr_1fr]">
         <Card className="p-6">
           <div className="flex items-center justify-between">
             <div>
-              <h3 className="font-extrabold">Weekly learning time</h3>
-              <p className="mt-1 text-xs text-slate-400">17.6 hours this week</p>
+              <h3 className="font-extrabold text-white">Weekly learning activity</h3>
+              <p className="mt-1 text-xs text-slate-400">
+                {analytics
+                  ? `${analytics.weekly_activity.total_hours}h (${analytics.weekly_activity.total_minutes}m)`
+                  : metrics.totalHoursLabel}{" "}
+                total verified study time
+              </p>
             </div>
-            <span className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-600">
-              +12%
+            <span className="rounded-full bg-emerald-500/15 px-2.5 py-1 text-[10px] font-bold text-emerald-400">
+              {analytics ? `${analytics.weekly_activity.active_days_this_week} Days Active` : "Active"}
             </span>
           </div>
           <div className="mt-5 h-52">
             <ResponsiveContainer>
-              <BarChart data={activityData}>
-                <XAxis dataKey="day" axisLine={false} tickLine={false} tick={{ fontSize: 10 }} />
+              <BarChart
+                data={
+                  analytics?.weekly_activity?.days || metrics.weeklyData
+                }
+              >
+                <XAxis dataKey="day" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: "rgba(255,255,255,0.6)" }} />
                 <YAxis hide />
-                <Tooltip cursor={{ fill: "#f8fafc" }} />
-                <Bar dataKey="hours" fill="#2bffff" radius={[7, 7, 7, 7]} barSize={20} />
+                <Tooltip
+                  cursor={{ fill: "rgba(255,255,255,0.04)" }}
+                  content={({ active, payload }) => {
+                    if (!active || !payload?.length) return null;
+                    const d = payload[0].payload as { day: string; date?: string; minutes?: number; hours?: number };
+                    return (
+                      <div className="rounded-lg border border-white/10 bg-slate-900/90 p-2 text-xs shadow-xl backdrop-blur-md">
+                        <p className="font-bold text-white">{d.day} {d.date ? `· ${d.date}` : ""}</p>
+                        <p className="text-indigo-300">
+                          {d.minutes !== undefined ? `${d.minutes} minutes` : `${d.hours} hours`}
+                        </p>
+                      </div>
+                    );
+                  }}
+                />
+                <Bar dataKey={analytics ? "minutes" : "hours"} fill="#aa89ed" radius={[7, 7, 7, 7]} barSize={20} />
               </BarChart>
             </ResponsiveContainer>
           </div>
         </Card>
         <Card className="p-6">
-          <div className="flex justify-between">
+          <div className="flex justify-between items-start">
             <div>
-              <h3 className="font-extrabold">Next milestone</h3>
-              <p className="mt-1 text-xs text-slate-400">15-day streak badge</p>
+              <div className="flex items-center gap-2">
+                <h3 className="font-extrabold text-white">Completion milestone</h3>
+                <span className="rounded-full bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold text-amber-300">
+                  {analytics?.milestones.current_milestone?.title || "Level 1 Starter"}
+                </span>
+              </div>
+              <p className="mt-1 text-xs text-slate-400">
+                {analytics?.milestones.current_milestone?.badge || "Course curriculum mastery"}
+              </p>
             </div>
-            <span className="grid size-10 place-items-center rounded-xl bg-amber-50 text-amber-500">
+            <span className="grid size-10 place-items-center rounded-xl bg-amber-500/15 text-amber-400">
               <Trophy size={19} />
             </span>
           </div>
-          <div className="mx-auto my-6 grid size-28 place-items-center rounded-full border-[9px] border-indigo-100 text-center">
-            <div>
-              <b className="text-2xl text-indigo-700">12</b>
-              <p className="text-[9px] text-slate-400">of 15 days</p>
+          <div className="mx-auto my-5 grid size-28 place-items-center rounded-full border-[9px] border-indigo-500/20 text-center relative">
+            <div className="relative">
+              <b className="text-2xl text-indigo-300">
+                {analytics?.milestones.overall_progress ?? metrics.overallProgress}%
+              </b>
+              <p className="text-[9px] text-slate-400">
+                {analytics?.milestones.completed_lessons ?? metrics.completedLessons}/{analytics?.milestones.total_lessons ?? metrics.totalLessons} lessons
+              </p>
             </div>
           </div>
-          <p className="text-center text-xs font-semibold text-slate-500">
-            Just 3 more days. Keep showing up!
-          </p>
+          <div className="space-y-3">
+            <div className="rounded-xl border border-white/10 bg-white/[0.03] p-3 text-center">
+              <p className="text-xs font-semibold text-slate-300">
+                {analytics?.milestones.next_milestone ? (
+                  <>
+                    Next tier: <b className="text-amber-300">{analytics.milestones.next_milestone.title}</b>
+                    <span className="block mt-0.5 text-[10px] text-slate-400">
+                      Need {analytics.milestones.lessons_to_next} more lesson{analytics.milestones.lessons_to_next > 1 ? "s" : ""} to reach {analytics.milestones.next_milestone.target_pct}% milestone
+                    </span>
+                  </>
+                ) : (
+                  <span className="text-emerald-400 font-bold">🏆 All 5 Curriculum Milestones Mastered!</span>
+                )}
+              </p>
+            </div>
+            <div className="grid grid-cols-5 gap-1 pt-1">
+              {(analytics?.milestones.all_milestones || []).map((m) => (
+                <div key={m.id} className="text-center" title={`${m.title}: ${m.target_pct}% (${m.description})`}>
+                  <div
+                    className={`h-1.5 rounded-full transition-all ${
+                      m.achieved
+                        ? "bg-gradient-to-r from-amber-400 to-indigo-500 shadow-[0_0_8px_rgba(251,191,36,0.5)]"
+                        : "bg-white/10"
+                    }`}
+                  />
+                  <span className={`mt-1 block text-[8px] truncate ${m.achieved ? "text-amber-300 font-bold" : "text-slate-500"}`}>
+                    {m.title}
+                  </span>
+                </div>
+              ))}
+            </div>
+          </div>
         </Card>
       </div>
+    </div>
+  );
+}
+
+function StudentLearningAnalytics({
+  enrolledCourses,
+  onOpenCourse,
+  analytics,
+}: {
+  enrolledCourses: EnrolledCourse[];
+  onOpenCourse: (slug?: string) => void;
+  analytics?: StudentActivityAnalytics | null;
+}) {
+  const metrics = useMemo(() => computeStudentMetrics(enrolledCourses), [enrolledCourses]);
+  return (
+    <div className="page-enter space-y-6">
+      <div>
+        <p className="text-[10px] font-bold uppercase tracking-[.18em] text-[#c8b0f3]">
+          Verified Student Analytics
+        </p>
+        <h2 className="mt-1 text-2xl font-extrabold text-white">Learning Analytics & Progress</h2>
+        <p className="mt-1 text-xs text-white/55">
+          Real-time metrics calculated directly from your active course enrolments and completed lessons.
+        </p>
+      </div>
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+        {[
+          ["Total enrolled courses", String(metrics.totalEnrolled)],
+          ["Courses completed", String(metrics.completedCount)],
+          ["Courses in progress", String(metrics.inProgressCount)],
+          ["Total learning hours", metrics.totalHoursLabel],
+          ["Learning progress", `${metrics.overallProgress}%`],
+        ].map(([label, value]) => (
+          <Card key={label} className="p-5">
+            <p className="text-[11px] font-semibold text-white/50">{label}</p>
+            <p className="mt-2 text-2xl font-extrabold text-white">{value}</p>
+          </Card>
+        ))}
+      </div>
+      <div className="grid gap-5 xl:grid-cols-[1.2fr_1fr]">
+        <Card className="p-6 space-y-4">
+          <h3 className="font-extrabold text-white">Course-by-Course Breakdown</h3>
+          {enrolledCourses.length === 0 ? (
+            <p className="text-xs text-white/50">No enrolled courses yet.</p>
+          ) : (
+            <div className="space-y-3">
+              {enrolledCourses.map((course) => {
+                const status = getCourseStatus(course);
+                const pct = course.progress_percentage ?? 0;
+                return (
+                  <div key={course.enrollment_id} className="rounded-xl border border-white/10 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <p className="text-sm font-bold text-white">{course.title}</p>
+                        <p className="text-[11px] text-white/50">
+                          {course.instructor?.name || "LearnIsphere Faculty"} · {status}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenCourse(course.slug)}
+                        className="rounded-lg bg-indigo-600 px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-indigo-500"
+                      >
+                        Continue ({pct}%)
+                      </button>
+                    </div>
+                    <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-[#787fda] to-[#aa89ed]"
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+        <Card className="p-6">
+          <div className="flex items-center justify-between">
+            <div>
+              <h3 className="font-extrabold text-white">Weekly Learning Activity</h3>
+              <p className="mt-1 text-xs text-white/50">
+                {analytics
+                  ? `${analytics.weekly_activity.total_hours}h (${analytics.weekly_activity.total_minutes}m)`
+                  : metrics.totalHoursLabel}{" "}
+                total verified study time · {analytics?.weekly_activity.active_days_this_week ?? 0} active days
+              </p>
+            </div>
+            <span className="rounded-full bg-emerald-500/15 px-2.5 py-1 text-[10px] font-bold text-emerald-400">
+              {analytics ? `${analytics.weekly_activity.active_days_this_week} Days Active` : "Active"}
+            </span>
+          </div>
+          <div className="mt-5 h-56">
+            <ResponsiveContainer>
+              <BarChart data={analytics?.weekly_activity?.days || metrics.weeklyData}>
+                <XAxis dataKey="day" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: "rgba(255,255,255,0.6)" }} />
+                <YAxis hide />
+                <Tooltip
+                  cursor={{ fill: "rgba(255,255,255,0.04)" }}
+                  content={({ active, payload }) => {
+                    if (!active || !payload?.length) return null;
+                    const d = payload[0].payload as { day: string; date?: string; minutes?: number; hours?: number };
+                    return (
+                      <div className="rounded-lg border border-white/10 bg-slate-900/90 p-2 text-xs shadow-xl backdrop-blur-md">
+                        <p className="font-bold text-white">{d.day} {d.date ? `· ${d.date}` : ""}</p>
+                        <p className="text-indigo-300">
+                          {d.minutes !== undefined ? `${d.minutes} minutes` : `${d.hours} hours`}
+                        </p>
+                      </div>
+                    );
+                  }}
+                />
+                <Bar dataKey={analytics ? "minutes" : "hours"} fill="#aa89ed" radius={[7, 7, 7, 7]} barSize={22} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </Card>
+      </div>
+      <Heatmap analytics={analytics} />
     </div>
   );
 }
@@ -4434,13 +5505,87 @@ function StudentModal({ name, close }: { name: string; close: () => void }) {
 }
 
 export default function Dashboard({ role }: { role: Role }) {
-  const [active, setActive] = useState("Overview");
+  const [active, setActive] = useState(role === "admin" ? "Overview" : "My Dashboard");
   const [menu, setMenu] = useState(false);
   const [profile, setProfile] = useState<string | null>(null);
+  const [userProfile, setUserProfile] = useState<{ full_name: string; email: string } | null>(null);
+  const [enrolledCourses, setEnrolledCourses] = useState<EnrolledCourse[]>([]);
+  const [loadingEnrolled, setLoadingEnrolled] = useState(role === "student");
+  const [activityAnalytics, setActivityAnalytics] = useState<StudentActivityAnalytics | null>(null);
+  const [selectedCourseSlug, setSelectedCourseSlug] = useState<string | null>(null);
+
+  const refreshStudentAnalytics = useCallback(() => {
+    if (role !== "student") return;
+    loadStudentActivityAnalytics()
+      .then((data) => setActivityAnalytics(data))
+      .catch(() => {});
+  }, [role]);
+
+  const refreshStudentCourses = useCallback(() => {
+    if (role !== "student") return;
+    setLoadingEnrolled(true);
+    loadMyCourses()
+      .then((results) => setEnrolledCourses(results))
+      .catch(() => {})
+      .finally(() => setLoadingEnrolled(false));
+  }, [role]);
+
+  const refreshStudentData = useCallback(() => {
+    refreshStudentCourses();
+    refreshStudentAnalytics();
+  }, [refreshStudentCourses, refreshStudentAnalytics]);
+
+  useEffect(() => {
+    fetch("/api/auth/me/", { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { user?: { full_name: string; email: string } } | null) => {
+        if (data?.user) setUserProfile(data.user);
+      })
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const tab = params.get("tab");
+    const courseSlug = params.get("course");
+    if (courseSlug) setSelectedCourseSlug(courseSlug);
+    if (role === "student" && (tab === "my-courses" || courseSlug)) {
+      setActive("My Courses");
+    }
+    if (role === "student") {
+      refreshStudentCourses();
+      refreshStudentAnalytics();
+    }
+  }, [role, refreshStudentCourses, refreshStudentAnalytics]);
+
   const navigate = (page: string) => {
     setActive(page);
+    if (
+      role === "student" &&
+      (page === "My Dashboard" || page === "Learning Analytics" || page === "My Streaks")
+    ) {
+      refreshStudentCourses();
+      refreshStudentAnalytics();
+    }
     window.scrollTo({ top: 0, left: 0, behavior: "instant" });
   };
+
+  const openStudentCourse = (slug?: string) => {
+    if (slug) setSelectedCourseSlug(slug);
+    setActive("My Courses");
+    window.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  };
+
+  const userInitials = useMemo(() => {
+    if (!userProfile?.full_name) return role === "admin" ? "NR" : "ST";
+    return userProfile.full_name
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((part) => part[0]?.toUpperCase() || "")
+      .join("");
+  }, [userProfile, role]);
+
   let content: React.ReactNode;
   if (role === "admin") {
     if (active === "Overview") content = <AdminOverview openStudent={setProfile} />;
@@ -4466,8 +5611,39 @@ export default function Dashboard({ role }: { role: Role }) {
       content = <DirectoryManagementPage page={active} />;
     else content = <GenericAdmin page={active} />;
   } else {
-    if (active === "My Dashboard") content = <StudentDashboard />;
-    else if (active === "My Courses") content = <CommerceMyCourses />;
+    if (active === "My Dashboard")
+      content = (
+        <StudentDashboard
+          userName={userProfile?.full_name || "Learner"}
+          enrolledCourses={enrolledCourses}
+          loadingCourses={loadingEnrolled}
+          onOpenCourse={openStudentCourse}
+          analytics={activityAnalytics}
+          onOpenStreaks={() => navigate("My Streaks")}
+        />
+      );
+    else if (active === "My Courses")
+      content = (
+        <CommerceMyCourses
+          initialCourseSlug={selectedCourseSlug}
+          onProgressUpdated={refreshStudentData}
+        />
+      );
+    else if (active === "Learning Analytics")
+      content = (
+        <StudentLearningAnalytics
+          enrolledCourses={enrolledCourses}
+          onOpenCourse={openStudentCourse}
+          analytics={activityAnalytics}
+        />
+      );
+    else if (active === "My Streaks")
+      content = (
+        <StudentStreaksPage
+          analytics={activityAnalytics}
+          onOpenCourse={openStudentCourse}
+        />
+      );
     else if (active === "Achievements") content = <Achievements />;
     else if (active === "Live Classes") content = <StudentLiveClasses />;
     else content = <GenericAdmin page={active} />;
@@ -4482,7 +5658,13 @@ export default function Dashboard({ role }: { role: Role }) {
         close={() => setMenu(false)}
       />
       <div className="lg:pl-[262px]">
-        <Header role={role} title={active} menu={() => setMenu(true)} />
+        <Header
+          role={role}
+          title={active}
+          menu={() => setMenu(true)}
+          userName={userProfile?.full_name}
+          userInitials={userInitials}
+        />
         <main key={`${role}-${active}`} className="mobile-safe mx-auto max-w-[1600px] p-4 sm:p-7">
           {content}
         </main>

@@ -3,6 +3,19 @@ from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
 
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+_env_file = BASE_DIR / ".env"
+if _env_file.is_file():
+    for _line in _env_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        _stripped = _line.strip()
+        if not _stripped or _stripped.startswith("#") or "=" not in _stripped:
+            continue
+        _key, _, _val = _stripped.partition("=")
+        _key = _key.strip()
+        _val = _val.strip().strip('"').strip("'")
+        if _key:
+            os.environ.setdefault(_key, _val)
+
 DEBUG = os.getenv("DJANGO_DEBUG", "true").lower() == "true"
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY")
 if not SECRET_KEY:
@@ -129,5 +142,28 @@ RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID", "")
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET", "")
 RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET", "")
 PAYMENT_PROVIDER = os.getenv("PAYMENT_PROVIDER", "razorpay").strip().lower()
+PAYMENT_TEST_MODE = os.getenv("PAYMENT_TEST_MODE", "false").strip().lower() in ("true", "1", "yes")
 COMMERCE_TAX_RATE = os.getenv("COMMERCE_TAX_RATE", "0")
+
+# Mux Video Configuration
+MUX_TOKEN_ID = os.getenv("MUX_TOKEN_ID", "").strip()
+MUX_TOKEN_SECRET = os.getenv("MUX_TOKEN_SECRET", "").strip()
+MUX_WEBHOOK_SECRET = os.getenv("MUX_WEBHOOK_SECRET", "").strip()
+MUX_ENVIRONMENT = os.getenv("MUX_ENVIRONMENT", "development" if DEBUG else "production").strip()
+MUX_SIGNING_KEY_ID = os.getenv("MUX_SIGNING_KEY_ID", "").strip()
+MUX_SIGNING_PRIVATE_KEY = os.getenv("MUX_SIGNING_PRIVATE_KEY", "").strip()
+MUX_PLAYBACK_TOKEN_TTL = int(os.getenv("MUX_PLAYBACK_TOKEN_TTL", "3600"))
+MUX_MAX_UPLOAD_SIZE_BYTES = int(os.getenv("MUX_MAX_UPLOAD_SIZE_BYTES", str(5 * 1024 * 1024 * 1024)))
+MUX_CORS_ORIGIN = os.getenv("MUX_CORS_ORIGIN", PUBLIC_SITE_ORIGIN).strip()
+
+# Private AWS S3 Configuration (PDFs & Learning Documents)
+AWS_S3_BUCKET_NAME = os.getenv("AWS_S3_BUCKET_NAME", "").strip()
+AWS_S3_REGION = os.getenv("AWS_S3_REGION", "ap-south-1").strip()
+AWS_ACCESS_KEY_ID = os.getenv("AWS_ACCESS_KEY_ID", "").strip()
+AWS_SECRET_ACCESS_KEY = os.getenv("AWS_SECRET_ACCESS_KEY", "").strip()
+AWS_S3_ENDPOINT_URL = os.getenv("AWS_S3_ENDPOINT_URL", "").strip() or None
+AWS_S3_PRESIGNED_UPLOAD_TTL = int(os.getenv("AWS_S3_PRESIGNED_UPLOAD_TTL", "900"))
+AWS_S3_PRESIGNED_DOWNLOAD_TTL = int(os.getenv("AWS_S3_PRESIGNED_DOWNLOAD_TTL", "900"))
+AWS_S3_MAX_DOCUMENT_SIZE_BYTES = int(os.getenv("AWS_S3_MAX_DOCUMENT_SIZE_BYTES", str(50 * 1024 * 1024)))
+
 

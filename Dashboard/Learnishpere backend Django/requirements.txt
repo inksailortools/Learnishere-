@@ -2,3 +2,7 @@ Django>=5.2,<5.3
 psycopg[binary]>=3.2,<4
 google-auth[requests]>=2.40,<3
 django-redis>=5.4,<6
+requests>=2.32,<3
+cryptography>=42.0,<47
+boto3>=1.34,<2
+

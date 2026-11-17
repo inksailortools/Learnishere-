@@ -11,7 +11,10 @@ from django.utils.http import urlsafe_base64_encode
 User = get_user_model()
 
 
-@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+@override_settings(
+    EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend",
+    PAYMENT_TEST_MODE=False,
+)
 class AuthenticationTests(TestCase):
     def test_registration_always_assigns_student_and_requires_verification(self):
         response = self.client.post(
