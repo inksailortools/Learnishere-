@@ -53,7 +53,77 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
       </>
     ),
     check: <path d="m5 12 4 4L19 6" />,
+    "cat-business-analysis": (
+      <>
+        <path d="M3 3v18h18" />
+        <path d="m7 14 4-4 3 3 5-6" />
+        <path d="M16 7h3v3" />
+      </>
+    ),
+    "cat-ai-automation": (
+      <>
+        <rect x="6" y="6" width="12" height="12" rx="3" />
+        <path d="M9 1v3M15 1v3M9 20v3M15 20v3M1 9h3M1 15h3M20 9h3M20 15h3" />
+        <circle cx="12" cy="12" r="2" />
+      </>
+    ),
+    "cat-web-development": (
+      <>
+        <polyline points="16 18 22 12 16 6" />
+        <polyline points="8 6 2 12 8 18" />
+        <line x1="14" y1="4" x2="10" y2="20" />
+      </>
+    ),
+    "cat-digital-marketing": (
+      <>
+        <path d="m3 11 18-5v12L3 13v-2Z" />
+        <path d="M11.6 16.8a3 3 0 1 1-5.8-1.6" />
+      </>
+    ),
+    "cat-sap": (
+      <>
+        <ellipse cx="12" cy="5" rx="8" ry="3" />
+        <path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5" />
+        <path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6" />
+      </>
+    ),
+    "cat-cloud-computing": (
+      <>
+        <path d="M17.5 19H9a5 5 0 1 1 .9-9.9 6 6 0 0 1 11.4 2.4A4 4 0 0 1 17.5 19Z" />
+      </>
+    ),
+    "cat-devops": (
+      <>
+        <circle cx="6" cy="6" r="3" />
+        <circle cx="18" cy="18" r="3" />
+        <path d="M8.6 8.6 15.4 15.4" />
+        <circle cx="18" cy="6" r="3" />
+        <path d="M18 9v6" />
+      </>
+    ),
+    "cat-3d-animation": (
+      <>
+        <path d="M12 2 3 7v10l9 5 9-5V7l-9-5Z" />
+        <path d="M3 7l9 5 9-5" />
+        <path d="M12 22V12" />
+      </>
+    ),
+    "cat-ui-ux-design": (
+      <>
+        <path d="m12 19 7-7 3 3-7 7-3-3Z" />
+        <path d="m18 13-1.5-7.5L2 2l3.5 14.5L13 18l5-5Z" />
+        <path d="m2 2 7.586 7.586" />
+        <circle cx="11" cy="11" r="2" />
+      </>
+    ),
+    "cat-languages": (
+      <>
+        <circle cx="12" cy="12" r="9" />
+        <path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18" />
+      </>
+    ),
   };
+  const fallback = paths.book;
   return (
     <svg
       aria-hidden="true"
@@ -66,7 +136,11 @@ export function Icon({ name, size = 20 }: { name: string; size?: number }) {
       strokeLinecap="round"
       strokeLinejoin="round"
     >
-      {paths[name]}
+      {paths[name] || fallback}
     </svg>
   );
+}
+
+export function CategoryIcon({ slug, size = 22 }: { slug: string; size?: number }) {
+  return <Icon name={`cat-${slug}`} size={size} />;
 }

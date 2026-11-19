@@ -4,9 +4,12 @@ import { Experience, Magnetic } from "./components/Experience";
 import { categories, faqs, instructors, shortCourseNames } from "./data";
 import { AuthPage } from "./components/AuthPage";
 import { CertificateVerifyPage } from "./components/CertificateVerifyPage";
-import { Icon } from "./components/SiteIcon";
+import { InstructorInvitePage } from "./components/InstructorInvitePage";
+import { CategoryIcon, Icon } from "./components/SiteIcon";
 import { authApi, type AuthUser } from "./lib/auth";
 import { CartPage, CheckoutPage, CourseDetailPage } from "./components/CommercePages";
+import { BundleCheckoutPage, BundleDetailPage, BundlesCataloguePage, HomeBundlesSection } from "./components/BundlePages";
+import { SocialProofSection } from "./components/SocialProofSection";
 import {
   commerceApi,
   formatCoursePrice,
@@ -18,6 +21,9 @@ const LearningUniverse = lazy(() => import("./components/LearningUniverse"));
 type Page =
   | { name: "home" }
   | { name: "courses" }
+  | { name: "bundles" }
+  | { name: "bundle"; slug: string }
+  | { name: "bundle-checkout"; slug: string }
   | { name: "course"; slug: string }
   | { name: "category"; slug: string }
   | { name: "short-courses" }
@@ -32,12 +38,14 @@ type Page =
   | { name: "forgot-password" }
   | { name: "verify-email" }
   | { name: "reset-password" }
+  | { name: "instructor-invite" }
   | { name: "verify-certificate"; identifier: string };
 
 function parsePath(): Page {
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
   if (path === "/") return { name: "home" };
   if (path === "/courses") return { name: "courses" };
+  if (path === "/bundles") return { name: "bundles" };
   if (path === "/short-courses") return { name: "short-courses" };
   if (path === "/cart") return { name: "cart" };
   if (path === "/checkout") return { name: "checkout" };
@@ -50,7 +58,12 @@ function parsePath(): Page {
   if (path === "/forgot-password") return { name: "forgot-password" };
   if (path === "/verify-email") return { name: "verify-email" };
   if (path === "/reset-password") return { name: "reset-password" };
+  if (path === "/instructor-invite") return { name: "instructor-invite" };
   if (path.startsWith("/verify-certificate/")) return { name: "verify-certificate", identifier: decodeURIComponent(path.split("/")[2] || "") };
+  if (path.startsWith("/bundle/") && path.endsWith("/checkout")) {
+    return { name: "bundle-checkout", slug: path.split("/")[2] || "" };
+  }
+  if (path.startsWith("/bundle/")) return { name: "bundle", slug: path.split("/")[2] || "" };
   if (path.startsWith("/course/")) return { name: "course", slug: path.split("/")[2] };
   if (path.startsWith("/courses/")) return { name: "category", slug: path.split("/")[2] };
   return { name: "home" };
@@ -98,6 +111,8 @@ function Header({
   cartCount,
   currentUser,
   onLogout,
+  courses,
+  liveCategories,
 }: {
   navigate: (to: string) => void;
   theme: string;
@@ -105,10 +120,13 @@ function Header({
   cartCount: number;
   currentUser: AuthUser | null;
   onLogout: () => void;
+  courses: CommerceCourse[];
+  liveCategories: PublicCategory[];
 }) {
   const [scrolled, setScrolled] = useState(false);
   const [open, setOpen] = useState(false);
   const [mega, setMega] = useState(false);
+  const [activeMegaCat, setActiveMegaCat] = useState("");
   const [profileMenu, setProfileMenu] = useState(false);
   const [announcementIdx, setAnnouncementIdx] = useState(0);
   const [announcementDismissed, setAnnouncementDismissed] = useState(false);
@@ -132,6 +150,25 @@ function Header({
       .slice(0, 2)
       .map((p) => p[0]?.toUpperCase() || "")
       .join("") || "U";
+
+  const megaCategories = useMemo(
+    () =>
+      (liveCategories.length > 0
+        ? liveCategories.map((c) => ({ name: c.name, slug: c.slug }))
+        : categories.map((c) => ({ name: c.name, slug: c.slug }))
+      ).slice(0, 8),
+    [liveCategories],
+  );
+  const selectedMegaCat =
+    megaCategories.find((c) => c.slug === activeMegaCat) || megaCategories[0] || null;
+  const megaCourses = useMemo(() => {
+    if (!selectedMegaCat) return courses.slice(0, 4);
+    const filtered = courses.filter(
+      (c) => c.category.toLowerCase() === selectedMegaCat.name.toLowerCase(),
+    );
+    return (filtered.length > 0 ? filtered : courses).slice(0, 4);
+  }, [courses, selectedMegaCat]);
+
   return (
     <>
       <div className={`announcement ${scrolled || announcementDismissed ? "is-hidden" : ""}`}>
@@ -176,35 +213,93 @@ function Header({
           <Logo navigate={navigate} />
           <nav className={`main-nav ${open ? "is-open" : ""}`} aria-label="Main navigation">
             <button onClick={() => go("/")}>Home</button>
-            <div className="nav-dropdown">
-              <button onClick={() => setMega(!mega)} aria-expanded={mega}>
-                Courses <span className="chevron">⌄</span>
+            <div
+              className="nav-dropdown"
+              onMouseEnter={() => setMega(true)}
+              onMouseLeave={() => setMega(false)}
+            >
+              <button
+                type="button"
+                onClick={() => setMega((v) => !v)}
+                aria-expanded={mega}
+              >
+                <span>Courses</span>
+                <svg
+                  className={`chevron ${mega ? "is-open" : ""}`}
+                  width="14"
+                  height="14"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M4 6l4 4 4-4"
+                    stroke="currentColor"
+                    strokeWidth="1.6"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </svg>
               </button>
               {mega && (
-                <div className="mega-menu">
-                  <div className="mega-intro">
-                    <span className="eyebrow">Explore learning</span>
-                    <h3>Find your next direction.</h3>
-                    <p>Career-focused pathways built around practical capability.</p>
-                    <button className="text-link" onClick={() => go("/courses")}>
-                      View all courses <Icon name="arrow" size={16} />
-                    </button>
+                <div className="mega-menu" role="region" aria-label="Course categories and featured courses">
+                  <div className="mega-cats">
+                    {megaCategories.map((c) => {
+                      const active = selectedMegaCat?.slug === c.slug;
+                      return (
+                        <button
+                          key={c.slug}
+                          type="button"
+                          className={`mega-cat-btn ${active ? "is-active" : ""}`}
+                          onMouseEnter={() => setActiveMegaCat(c.slug)}
+                          onFocus={() => setActiveMegaCat(c.slug)}
+                          onClick={() => go(`/courses/${c.slug}`)}
+                        >
+                          <span>{c.name}</span>
+                          <span aria-hidden="true">›</span>
+                        </button>
+                      );
+                    })}
                   </div>
-                  <div className="mega-links">
-                    {categories.slice(0, 8).map((c) => (
-                      <button key={c.slug} onClick={() => go(`/courses/${c.slug}`)}>
-                        <span style={{ background: c.accent }} />
-                        {c.name}
+                  <div className="mega-courses-panel">
+                    <div className="mega-courses-grid">
+                      {megaCourses.map((course) => (
+                        <button
+                          key={course.slug}
+                          type="button"
+                          className="mega-course-card"
+                          onClick={() => go(`/course/${course.slug}`)}
+                        >
+                          {(course.featured || course.discount_percent > 0) && (
+                            <span className="mega-course-badge">
+                              {course.featured ? "Popular" : `Save ${course.discount_percent}%`}
+                            </span>
+                          )}
+                          <h4>{course.title}</h4>
+                          <div className="mega-course-meta">
+                            <span>{course.duration || course.qualification}</span>
+                            {course.price_available && (
+                              <strong>{formatCoursePrice(course.price, course.currency)}</strong>
+                            )}
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                    <div className="mega-footer">
+                      <button
+                        type="button"
+                        className="mega-view-all"
+                        onClick={() => go("/courses")}
+                      >
+                        View All Courses
                       </button>
-                    ))}
+                    </div>
                   </div>
                 </div>
               )}
             </div>
             <button onClick={() => go("/programmes")}>Programmes</button>
-            <button onClick={() => go("/short-courses")}>Short courses</button>
             <button onClick={() => go("/about")}>About</button>
-            <button onClick={() => go("/resources")}>Resources</button>
             <button onClick={() => go("/contact")}>Contact</button>
           </nav>
           <div className="nav-actions">
@@ -246,7 +341,11 @@ function Header({
                       onClick={() => {
                         setProfileMenu(false);
                         window.location.assign(
-                          currentUser.role === "super_admin" ? "/dashboard/admin" : "/dashboard/student"
+                          currentUser.role === "super_admin"
+                            ? "/dashboard/admin"
+                            : currentUser.role === "instructor"
+                            ? "/dashboard/instructor"
+                            : "/dashboard/student"
                         );
                       }}
                     >
@@ -482,90 +581,17 @@ function Hero({ navigate }: { navigate: (to: string) => void }) {
             </Suspense>
           )}
           <div className="preview-glow" />
-          <div className="preview-window">
-            <div className="window-top">
-              <span className="mini-logo">L</span>
-              <div className="window-search">Search your learning</div>
-              <div className="avatar">AJ</div>
-            </div>
-            <div className="window-body">
-              <aside>
-                <span className="side-active">Overview</span>
-                <span>My learning</span>
-                <span>Projects</span>
-                <span>Certificates</span>
-                <div className="side-card">
-                  <small>Weekly progress</small>
-                  <strong>4 of 5</strong>
-                  <div>
-                    <i />
-                  </div>
-                </div>
-              </aside>
-              <main>
-                <p className="preview-kicker">WELCOME BACK, ALEX</p>
-                <h3>Keep building momentum.</h3>
-                <div className="continue-card">
-                  <div className="continue-art">
-                    <span>&lt;/&gt;</span>
-                  </div>
-                  <div>
-                    <small>CONTINUE LEARNING</small>
-                    <strong>Modern Web Development</strong>
-                    <p>Module 3 · JavaScript foundations</p>
-                    <div className="progress">
-                      <i />
-                    </div>
-                  </div>
-                  <button>
-                    <Icon name="play" size={15} />
-                  </button>
-                </div>
-                <div className="preview-stats">
-                  <div>
-                    <span>Learning streak</span>
-                    <strong>
-                      08 <small>days</small>
-                    </strong>
-                  </div>
-                  <div>
-                    <span>Course progress</span>
-                    <strong>
-                      64<small>%</small>
-                    </strong>
-                  </div>
-                  <div>
-                    <span>Projects</span>
-                    <strong>03</strong>
-                  </div>
-                </div>
-                <div className="preview-bottom">
-                  <div>
-                    <span>Recent activity</span>
-                    <p>
-                      <i />
-                      Responsive layout completed
-                    </p>
-                    <p>
-                      <i />
-                      Quiz score recorded
-                    </p>
-                  </div>
-                  <div className="mini-chart">
-                    <span>Weekly focus</span>
-                    <div>
-                      <i style={{ height: "35%" }} />
-                      <i style={{ height: "55%" }} />
-                      <i style={{ height: "42%" }} />
-                      <i style={{ height: "80%" }} />
-                      <i style={{ height: "66%" }} />
-                      <i style={{ height: "92%" }} />
-                      <i style={{ height: "50%" }} />
-                    </div>
-                  </div>
-                </div>
-              </main>
-            </div>
+          <div className="preview-window preview-video-frame">
+            <video
+              className="preview-video"
+              src="https://res.cloudinary.com/dqyutlbfq/video/upload/v1795088029/Laptop_displaying_SaaS_dashboard_7a51b8e8_1080p.mp4"
+              autoPlay
+              loop
+              muted
+              playsInline
+              preload="metadata"
+              aria-label="LearnIsphere interactive learning dashboard preview"
+            />
           </div>
           <div className="float-card">
             <span>
@@ -602,6 +628,10 @@ function Home({
   return (
     <main>
       <Hero navigate={navigate} />
+      <SocialProofSection
+        courseCount={courses.length}
+        categoryCount={categories.length}
+      />
       <section className="section categories-section">
         <SectionHeading
           eyebrow="Explore your direction"
@@ -625,11 +655,7 @@ function Home({
                 className="category-icon"
                 style={{ "--accent": category.accent } as React.CSSProperties}
               >
-                {category.name
-                  .split(" ")
-                  .map((x) => x[0])
-                  .join("")
-                  .slice(0, 2)}
+                <CategoryIcon slug={category.slug} size={22} />
               </span>
               <h3>{category.name}</h3>
               <p>{category.short}</p>
@@ -806,10 +832,28 @@ function Home({
           ))}
         </div>
       </section>
+      <HomeBundlesSection navigate={navigate} />
       <FinalCta navigate={navigate} />
     </main>
   );
 }
+
+type PublicCategory = {
+  id: number;
+  name: string;
+  slug: string;
+  previous_slugs?: string[];
+  description?: string;
+  image_url?: string;
+  courses_count?: number;
+  seo_title?: string;
+  seo_description?: string;
+  seo_focus_keyword?: string;
+  canonical_url?: string;
+  og_title?: string;
+  og_description?: string;
+  og_image_url?: string;
+};
 
 function CourseCatalogue({
   navigate,
@@ -820,6 +864,7 @@ function CourseCatalogue({
   addToCart,
   buyNow,
   initialCategory,
+  liveCategories = [],
 }: {
   navigate: (to: string) => void;
   courses: CommerceCourse[];
@@ -829,11 +874,54 @@ function CourseCatalogue({
   addToCart: (course: CommerceCourse) => void;
   buyNow: (course: CommerceCourse) => void;
   initialCategory?: string;
+  liveCategories?: PublicCategory[];
 }) {
-  const categoryName = categories.find((c) => c.slug === initialCategory)?.name || "All";
+  const activeCatList = liveCategories.length > 0
+    ? liveCategories.map((c) => ({ ...c, short: c.description || "" }))
+    : categories;
+  const matchedCat = activeCatList.find(
+    (c) =>
+      c.slug === initialCategory ||
+      ("previous_slugs" in c && Array.isArray(c.previous_slugs) && c.previous_slugs.includes(initialCategory || ""))
+  );
+  const categoryName = matchedCat?.name || "All";
   const [query, setQuery] = useState("");
   const [category, setCategory] = useState(categoryName);
   const [type, setType] = useState("All");
+
+  useEffect(() => {
+    setCategory(matchedCat?.name || "All");
+  }, [matchedCat?.name, initialCategory]);
+
+  useEffect(() => {
+    if (!matchedCat || !("seo_title" in matchedCat)) return;
+    const cat = matchedCat as PublicCategory;
+    if (cat.seo_title) document.title = cat.seo_title;
+    const setMeta = (attr: "name" | "property", key: string, val?: string) => {
+      if (!val) return;
+      let el = document.querySelector(`meta[${attr}="${key}"]`);
+      if (!el) {
+        el = document.createElement("meta");
+        el.setAttribute(attr, key);
+        document.head.appendChild(el);
+      }
+      el.setAttribute("content", val);
+    };
+    setMeta("name", "description", cat.seo_description || cat.description);
+    setMeta("name", "keywords", cat.seo_focus_keyword);
+    setMeta("property", "og:title", cat.og_title || cat.seo_title || cat.name);
+    setMeta("property", "og:description", cat.og_description || cat.seo_description || cat.description);
+    setMeta("property", "og:image", cat.og_image_url || cat.image_url);
+    if (cat.canonical_url) {
+      let link = document.querySelector('link[rel="canonical"]');
+      if (!link) {
+        link = document.createElement("link");
+        link.setAttribute("rel", "canonical");
+        document.head.appendChild(link);
+      }
+      link.setAttribute("href", cat.canonical_url);
+    }
+  }, [matchedCat]);
   const filtered = useMemo(
     () =>
       courses.filter(
@@ -851,7 +939,7 @@ function CourseCatalogue({
         title={initialCategory ? categoryName : "Find the learning that fits your next move."}
         copy={
           initialCategory
-            ? categories.find((c) => c.slug === initialCategory)?.short || ""
+            ? matchedCat?.short || ""
             : "Explore professional programmes, certifications, SAP modules and focused short courses."
         }
       />
@@ -872,7 +960,7 @@ function CourseCatalogue({
             aria-label="Filter by category"
           >
             <option>All</option>
-            {categories.map((c) => (
+            {activeCatList.map((c) => (
               <option key={c.slug}>{c.name}</option>
             ))}
           </select>
@@ -1336,6 +1424,16 @@ export default function App() {
   const [catalogReload, setCatalogReload] = useState(0);
   const [cartSlugs, setCartSlugs] = useState<string[]>(readCart);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+  const [liveCategories, setLiveCategories] = useState<PublicCategory[]>([]);
+
+  useEffect(() => {
+    fetch("/api/categories/", { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { results?: PublicCategory[] } | null) => {
+        if (data?.results) setLiveCategories(data.results);
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -1420,8 +1518,12 @@ export default function App() {
     retry: retryCatalog,
     addToCart,
     buyNow,
+    liveCategories,
   };
   if (page.name === "home") content = <Home navigate={navigate} {...catalogProps} />;
+  else if (page.name === "bundles") content = <BundlesCataloguePage navigate={navigate} />;
+  else if (page.name === "bundle") content = <BundleDetailPage slug={page.slug} navigate={navigate} />;
+  else if (page.name === "bundle-checkout") content = <BundleCheckoutPage slug={page.slug} navigate={navigate} />;
   else if (page.name === "courses") content = <CourseCatalogue navigate={navigate} {...catalogProps} />;
   else if (page.name === "category")
     content = <CourseCatalogue navigate={navigate} {...catalogProps} initialCategory={page.slug} />;
@@ -1445,6 +1547,8 @@ export default function App() {
   else if (page.name === "programmes") content = <Programmes navigate={navigate} />;
   else if (page.name === "verify-certificate")
     content = <CertificateVerifyPage identifier={page.identifier} navigate={navigate} />;
+  else if (page.name === "instructor-invite")
+    content = <InstructorInvitePage navigate={navigate} />;
   else if (page.name === "about" || page.name === "resources")
     content = <ContentPage kind={page.name} navigate={navigate} />;
   else content = <Contact />;
@@ -1457,6 +1561,8 @@ export default function App() {
         cartCount={cartCount}
         currentUser={currentUser}
         onLogout={handleLogout}
+        courses={catalog.courses}
+        liveCategories={liveCategories}
       />
       {content}
       <Footer navigate={navigate} />

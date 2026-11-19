@@ -30,13 +30,18 @@ class UserManager(BaseUserManager):
 
 DEFAULT_NOTIFICATION_PREFERENCES = {
     "course_announcements": True,
+    "course_updates": True,
     "learning_reminders": True,
     "achievement_notifications": True,
     "certificate_notifications": True,
     "live_class_reminders": True,
+    "assignment_reminders": True,
+    "quiz_notifications": True,
+    "promotional_notifications": True,
     "security_notifications": True,
     "email_notifications": True,
     "in_app_notifications": True,
+    "browser_push_notifications": False,
 }
 
 

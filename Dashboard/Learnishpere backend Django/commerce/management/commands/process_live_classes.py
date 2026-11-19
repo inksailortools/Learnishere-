@@ -7,6 +7,7 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from commerce.live_lifecycle import reconcile_expired_live_sessions
+from commerce.notifications_engine import process_due_campaigns
 from commerce.models import (
     LiveClassReminder,
     LiveSession,
@@ -68,7 +69,8 @@ class Command(BaseCommand):
 
         # 2 & 3. Terminate expired live sessions and mark missed scheduled sessions
         recovered_sessions, missed_sessions = reconcile_expired_live_sessions(now=now)
+        dispatched_campaigns = process_due_campaigns(now=now)
 
         self.stdout.write(
-            f"Processed reminders={sent_reminders}, recovered={recovered_sessions}, missed={missed_sessions}"
+            f"Processed reminders={sent_reminders}, recovered={recovered_sessions}, missed={missed_sessions}, campaigns={dispatched_campaigns}"
         )

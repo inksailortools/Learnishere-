@@ -179,6 +179,8 @@ export type EnrolledCourse = {
   difficulty: string;
   enrollment_id: number;
   enrolled_at: string;
+  bundle_name?: string | null;
+  bundle_slug?: string | null;
   progress_percentage?: number;
   completed_lessons_count?: number;
   total_lessons_count?: number;
@@ -958,9 +960,16 @@ export default function CommerceMyCourses({
                         <span className="text-[9px] font-bold uppercase tracking-widest text-[#c8b0f3]">
                           {course.category} · {course.qualification}
                         </span>
-                        <span className={`rounded-full border px-2 py-0.5 text-[9px] font-bold ${statusStyle}`}>
-                          {status}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          {course.bundle_name && (
+                            <span className="rounded-full border border-indigo-400/35 bg-indigo-400/15 px-2 py-0.5 text-[9px] font-bold text-indigo-200">
+                              Bundle · {course.bundle_name}
+                            </span>
+                          )}
+                          <span className={`rounded-full border px-2 py-0.5 text-[9px] font-bold ${statusStyle}`}>
+                            {status}
+                          </span>
+                        </div>
                       </div>
                       <h3 className="mt-1 truncate text-sm font-bold text-white">{course.title}</h3>
                       <p className="mt-0.5 text-[11px] text-white/60">

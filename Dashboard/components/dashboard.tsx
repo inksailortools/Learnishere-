@@ -3,6 +3,17 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import StudentLiveClasses from "./student-live-classes";
 import { AdminLiveClassesSection, LiveTimelineLive } from "./admin-live-classes";
+import { NotificationsManager, StudentNotificationsCenter } from "./notifications-manager";
+import { AdminReportsPage } from "./admin-reports";
+import { AdminInstructorsPage } from "./admin-instructors";
+import { AdminBundlesPage } from "./admin-bundles";
+import { AdminCategoriesPage } from "./admin-categories";
+import {
+  InstructorAnalyticsPage,
+  InstructorCoursesPage,
+  InstructorOverview,
+  InstructorStudentsPage,
+} from "./instructor-portal";
 import {
   AdminCertificatesPanel,
   HeaderNotifications,
@@ -107,7 +118,7 @@ import {
   YAxis,
 } from "recharts";
 
-type Role = "admin" | "student";
+type Role = "admin" | "instructor" | "student";
 type IconType = React.ComponentType<{ className?: string; size?: number }>;
 
 const revenueData = [
@@ -237,12 +248,22 @@ const studentNav: [string, IconType][] = [
   ["My Dashboard", LayoutDashboard],
   ["My Courses", BookOpen],
   ["Live Classes", Video],
+  ["Notifications", Bell],
   ["Learning Analytics", BarChart3],
   ["My Streaks", Flame],
   ["Achievements", Trophy],
   ["Certificates", Award],
   ["My Profile", UserRound],
   ["Settings", Settings],
+];
+const instructorNav: [string, IconType][] = [
+  ["Overview", LayoutDashboard],
+  ["My Courses", BookOpen],
+  ["My Students", Users],
+  ["Live Classes", Video],
+  ["Notifications", Bell],
+  ["Teaching Analytics", BarChart3],
+  ["Profile & Settings", Settings],
 ];
 
 const kpis = [
@@ -316,7 +337,7 @@ function Sidebar({
   open: boolean;
   close: () => void;
 }) {
-  const nav = role === "admin" ? adminNav : studentNav;
+  const nav = role === "admin" ? adminNav : role === "instructor" ? instructorNav : studentNav;
   const [showHelp, setShowHelp] = useState(true);
   const selectPage = (label: string) => {
     onChange(label);
@@ -342,7 +363,7 @@ function Sidebar({
           </button>
         </div>
         <div className="mb-3 px-3 text-[10px] font-bold uppercase tracking-[.16em] text-slate-400">
-          {role === "admin" ? "Institute workspace" : "Learning space"}
+          {role === "admin" ? "Institute workspace" : role === "instructor" ? "Teaching workspace" : "Learning space"}
         </div>
         <nav className="scrollbar-none min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
           {nav.map(([label, Icon]) => (
@@ -409,13 +430,13 @@ function Header({
         </button>
         <div>
           <p className="hidden text-[10px] font-bold uppercase tracking-widest text-slate-400 sm:block">
-            {role === "admin" ? "Admin console" : "Student portal"}
+            {role === "admin" ? "Admin console" : role === "instructor" ? "Instructor portal" : "Student portal"}
           </p>
           <h1 className="text-lg font-bold text-slate-900">{title}</h1>
         </div>
       </div>
       <div className="flex items-center gap-2 sm:gap-3">
-        <HeaderNotifications role={role} />
+        <HeaderNotifications role={role === "admin" ? "admin" : "student"} />
         <button className="flex items-center gap-2 rounded-xl border bg-white p-1.5 pr-2.5" title={userName}>
           <span className="grid size-7 place-items-center rounded-lg bg-indigo-100 text-[10px] font-bold text-indigo-700">
             {userInitials || (role === "admin" ? "NR" : "ST")}
@@ -1520,6 +1541,15 @@ function CourseWizard({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [activeCategories, setActiveCategories] = useState<{ id: number; name: string }[]>([]);
+  useEffect(() => {
+    fetch("/api/admin/categories/?status=active&page_size=100", { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((res: { results?: { id: number; name: string }[] } | null) => {
+        if (res?.results) setActiveCategories(res.results);
+      })
+      .catch(() => {});
+  }, []);
   const [moduleTitle, setModuleTitle] = useState("");
   const [moduleDescription, setModuleDescription] = useState("");
   const [moduleObjectives, setModuleObjectives] = useState("");
@@ -2776,6 +2806,15 @@ function CourseEditor({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [activeCategories, setActiveCategories] = useState<{ id: number; name: string }[]>([]);
+  useEffect(() => {
+    fetch("/api/admin/categories/?status=active&page_size=100", { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((res: { results?: { id: number; name: string }[] } | null) => {
+        if (res?.results) setActiveCategories(res.results);
+      })
+      .catch(() => {});
+  }, []);
   const [moduleTitle, setModuleTitle] = useState("");
   const [lessonDrafts, setLessonDrafts] = useState<Record<number, {
     title: string;
@@ -2972,7 +3011,27 @@ function CourseEditor({
                   <div className="grid gap-4 sm:grid-cols-2">
                     {field("Course title", draft.title, (value) => updateDraft("title", value), { required: true })}
                     {field("URL slug", draft.slug, (value) => updateDraft("slug", value), { required: true })}
-                    {field("Course category", draft.category, (value) => updateDraft("category", value), { required: true })}
+                    {activeCategories.length > 0 ? (
+                      <label className="block">
+                        <span className="mb-2 block text-[11px] font-bold text-white/65">Course category</span>
+                        <select
+                          className={inputClass}
+                          required
+                          value={draft.category}
+                          onChange={(event) => updateDraft("category", event.target.value)}
+                        >
+                          <option value="">Select category…</option>
+                          {!activeCategories.some((c) => c.name === draft.category) && draft.category && (
+                            <option value={draft.category}>{draft.category}</option>
+                          )}
+                          {activeCategories.map((c) => (
+                            <option key={c.id} value={c.name}>{c.name}</option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : (
+                      field("Course category", draft.category, (value) => updateDraft("category", value), { required: true })
+                    )}
                     <label className="block">
                       <span className="mb-2 block text-[11px] font-bold text-white/65">Course type</span>
                       <select className={inputClass} value={draft.qualification} onChange={(event) => updateDraft("qualification", event.target.value)}>
@@ -6081,7 +6140,9 @@ function StudentModal({ studentId, close }: { studentId: number | string; close:
 }
 
 export default function Dashboard({ role }: { role: Role }) {
-  const [active, setActive] = useState(role === "admin" ? "Overview" : "My Dashboard");
+  const [active, setActive] = useState(
+    role === "admin" || role === "instructor" ? "Overview" : "My Dashboard"
+  );
   const [menu, setMenu] = useState(false);
   const [profile, setProfile] = useState<number | string | null>(null);
   const [userProfile, setUserProfile] = useState<{ full_name: string; email: string } | null>(null);
@@ -6171,13 +6232,15 @@ export default function Dashboard({ role }: { role: Role }) {
     else if (active === "Courses") content = <CoursesPage />;
     else if (isCommerceSection(active)) content = <CommerceManager section={active} />;
     else if (active === "Live Classes") content = <AdminLiveClassesSection />;
+    else if (active === "Notifications") content = <NotificationsManager />;
+    else if (active === "Reports") content = <AdminReportsPage onOpenStudent={setProfile} />;
+    else if (active === "Instructors") content = <AdminInstructorsPage />;
+    else if (active === "Categories") content = <AdminCategoriesPage />;
+    else if (active === "Course Bundles") content = <AdminBundlesPage />;
     else if (active === "SEO Manager") content = <SeoManagerPage />;
     else if (active === "Certificates") content = <AdminCertificatesPanel />;
     else if (
       [
-        "Instructors",
-        "Categories",
-        "Course Bundles",
         "Coupons & Discounts",
         "Reviews & Feedback",
         "Blog & Content",
@@ -6188,6 +6251,23 @@ export default function Dashboard({ role }: { role: Role }) {
     )
       content = <DirectoryManagementPage page={active} />;
     else content = <GenericAdmin page={active} />;
+  } else if (role === "instructor") {
+    if (active === "Overview") content = <InstructorOverview onNavigate={navigate} />;
+    else if (active === "My Courses") content = <InstructorCoursesPage />;
+    else if (active === "My Students") content = <InstructorStudentsPage />;
+    else if (active === "Live Classes") content = <AdminLiveClassesSection />;
+    else if (active === "Notifications") content = <NotificationsManager isInstructor />;
+    else if (active === "Teaching Analytics") content = <InstructorAnalyticsPage />;
+    else if (active === "Profile & Settings")
+      content = (
+        <div className="space-y-6">
+          <StudentProfilePage
+            onProfileUpdated={(u) => setUserProfile({ full_name: u.full_name, email: u.email })}
+          />
+          <StudentSettingsPage />
+        </div>
+      );
+    else content = <InstructorOverview onNavigate={navigate} />;
   } else {
     if (active === "My Dashboard")
       content = (
@@ -6232,6 +6312,7 @@ export default function Dashboard({ role }: { role: Role }) {
       );
     else if (active === "Settings") content = <StudentSettingsPage />;
     else if (active === "Live Classes") content = <StudentLiveClasses />;
+    else if (active === "Notifications") content = <StudentNotificationsCenter onNavigateTab={navigate} />;
     else content = <GenericAdmin page={active} />;
   }
   return (

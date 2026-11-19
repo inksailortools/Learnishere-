@@ -23,13 +23,15 @@ def _should_start_scheduler() -> bool:
 def _scheduler_loop() -> None:
     from django.db import close_old_connections
     from .live_lifecycle import reconcile_expired_live_sessions
+    from .notifications_engine import process_due_campaigns
 
     while True:
         try:
             close_old_connections()
             reconcile_expired_live_sessions()
+            process_due_campaigns()
         except Exception:
-            logger.exception("Background live session scheduler iteration failed.")
+            logger.exception("Background live session & notification scheduler iteration failed.")
         finally:
             try:
                 close_old_connections()

@@ -1,0 +1,6 @@
+{
+  "$schema": "https://ui.shadcn.com/schema.json",
+  "registries": {
+    "@magicui": "https://magicui.design/r/{name}.json"
+  }
+}

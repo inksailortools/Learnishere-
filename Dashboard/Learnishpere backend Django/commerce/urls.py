@@ -1,6 +1,7 @@
 from django.urls import path
 
-from . import admin_analytics_views, live_views, views
+from . import admin_analytics_views, bundle_views, category_views, instructor_views, live_views, notification_views, views
+from .reports import views as report_views
 
 urlpatterns = [
     path("admin/uploads/", views.admin_upload, name="admin-course-upload"),
@@ -23,6 +24,7 @@ urlpatterns = [
     path("enrollments/achievements/", views.student_achievements_list, name="student-achievements-list"),
     path("enrollments/notifications/", views.student_notifications_list, name="student-notifications-list"),
     path("enrollments/notifications/read/", views.student_notifications_mark_read, name="student-notifications-mark-read"),
+    path("enrollments/notifications/<int:notif_id>/click/", views.student_notifications_track_click, name="student-notifications-click"),
     path("enrollments/certificates/", views.student_certificates_list, name="student-certificates-list"),
     path("enrollments/certificates/<uuid:cert_id>/download/", views.student_certificate_download, name="student-certificate-download"),
     path("enrollments/certificates/<uuid:cert_id>/retry/", views.student_certificate_retry, name="student-certificate-retry"),
@@ -62,6 +64,79 @@ urlpatterns = [
     path("admin/analytics/", admin_analytics_views.admin_analytics, name="admin-analytics"),
     path("admin/students/", admin_analytics_views.admin_students_list, name="admin-students-list"),
     path("admin/students/<int:student_id>/", admin_analytics_views.admin_student_detail, name="admin-student-detail"),
+
+    # Public Categories
+    path("categories/", category_views.public_categories_list, name="public-categories-list"),
+
+    # Admin Categories Management
+    path("admin/categories/", category_views.admin_categories_list, name="admin-categories-list"),
+    path("admin/categories/upload-image/", category_views.admin_category_upload_image, name="admin-category-upload-image"),
+    path("admin/categories/<int:cat_id>/", category_views.admin_category_detail, name="admin-category-detail"),
+    path("admin/categories/<int:cat_id>/toggle-status/", category_views.admin_category_toggle_status, name="admin-category-toggle-status"),
+
+    # Public & Checkout Course Bundles
+    path("bundles/", bundle_views.public_bundles_list, name="public-bundles-list"),
+    path("bundles/<slug:slug>/", bundle_views.public_bundle_detail, name="public-bundle-detail"),
+    path("bundles/<slug:slug>/checkout-quote/", bundle_views.bundle_checkout_quote, name="bundle-checkout-quote"),
+    path("bundles/<slug:slug>/checkout/", bundle_views.bundle_checkout, name="bundle-checkout"),
+
+    # Admin Course Bundles Management
+    path("admin/bundles/", bundle_views.admin_bundles_list, name="admin-bundles-list"),
+    path("admin/bundles/available-courses/", bundle_views.admin_bundle_available_courses, name="admin-bundle-available-courses"),
+    path("admin/bundles/upload-image/", bundle_views.admin_bundle_upload_image, name="admin-bundle-upload-image"),
+    path("admin/bundles/<int:bundle_id>/", bundle_views.admin_bundle_detail, name="admin-bundle-detail"),
+    path("admin/bundles/<int:bundle_id>/publish/", bundle_views.admin_bundle_publish, name="admin-bundle-publish"),
+    path("admin/bundles/<int:bundle_id>/unpublish/", bundle_views.admin_bundle_unpublish, name="admin-bundle-unpublish"),
+    path("admin/bundles/<int:bundle_id>/archive/", bundle_views.admin_bundle_archive, name="admin-bundle-archive"),
+    path("admin/bundles/<int:bundle_id>/duplicate/", bundle_views.admin_bundle_duplicate, name="admin-bundle-duplicate"),
+    path("admin/bundles/<int:bundle_id>/analytics/", bundle_views.admin_bundle_analytics, name="admin-bundle-analytics"),
+
+    # Admin Reports & Business Intelligence
+    path("admin/reports/options/", report_views.report_options, name="admin-reports-options"),
+    path("admin/reports/overview/", report_views.report_overview, name="admin-reports-overview"),
+    path("admin/reports/revenue/", report_views.report_revenue, name="admin-reports-revenue"),
+    path("admin/reports/student-progress/", report_views.report_student_progress, name="admin-reports-student-progress"),
+    path("admin/reports/attendance/", report_views.report_attendance, name="admin-reports-attendance"),
+    path("admin/reports/notifications/", report_views.report_notifications, name="admin-reports-notifications"),
+    path("admin/reports/export/csv/", report_views.report_export_csv, name="admin-reports-export-csv"),
+    path("admin/reports/export/pdf/", report_views.report_export_pdf, name="admin-reports-export-pdf"),
+
+    # Admin Instructor Management
+    path("admin/instructors/", instructor_views.admin_instructors_list, name="admin-instructors-list"),
+    path("admin/instructors/<int:instructor_id>/", instructor_views.admin_instructor_detail, name="admin-instructor-detail"),
+    path("admin/instructors/<int:instructor_id>/activate/", instructor_views.admin_instructor_activate, name="admin-instructor-activate"),
+    path("admin/instructors/<int:instructor_id>/deactivate/", instructor_views.admin_instructor_deactivate, name="admin-instructor-deactivate"),
+    path("admin/instructors/<int:instructor_id>/courses/", instructor_views.admin_instructor_courses, name="admin-instructor-courses"),
+    path("admin/instructors/<int:instructor_id>/courses/<int:course_id>/", instructor_views.admin_instructor_course_remove, name="admin-instructor-course-remove"),
+    path("admin/instructors/<int:instructor_id>/analytics/", instructor_views.admin_instructor_analytics, name="admin-instructor-analytics"),
+    path("admin/instructors/<int:instructor_id>/resend-invitation/", instructor_views.admin_instructor_resend_invitation, name="admin-instructor-resend-invite"),
+    path("admin/instructors/<int:instructor_id>/cancel-invitation/", instructor_views.admin_instructor_cancel_invitation, name="admin-instructor-cancel-invite"),
+
+    # Instructor Invitation Acceptance & Dedicated Instructor Portal APIs
+    path("auth/instructor-invitation/", instructor_views.instructor_invitation_accept, name="instructor-invitation-accept"),
+    path("instructor/overview/", instructor_views.instructor_overview, name="instructor-overview"),
+    path("instructor/courses/", instructor_views.instructor_courses_list, name="instructor-courses-list"),
+    path("instructor/courses/<int:course_id>/", instructor_views.instructor_course_detail, name="instructor-course-detail"),
+    path("instructor/students/", instructor_views.instructor_students_list, name="instructor-students-list"),
+    path("instructor/students/<int:student_id>/progress/", instructor_views.instructor_student_progress, name="instructor-student-progress"),
+    path("instructor/analytics/", instructor_views.instructor_analytics, name="instructor-analytics"),
+
+    # Enterprise Notification & Communication Management System
+    path("notifications/dashboard/", notification_views.notifications_dashboard, name="notifications-dashboard"),
+    path("notifications/options/", notification_views.notifications_options, name="notifications-options"),
+    path("notifications/preview-audience/", notification_views.notifications_preview_audience, name="notifications-preview-audience"),
+    path("notifications/campaigns/", notification_views.notifications_campaigns_list, name="notifications-campaigns-list"),
+    path("notifications/campaigns/<uuid:campaign_id>/", notification_views.notifications_campaign_detail, name="notifications-campaign-detail"),
+    path("notifications/campaigns/<uuid:campaign_id>/duplicate/", notification_views.notifications_campaign_duplicate, name="notifications-campaign-duplicate"),
+    path("notifications/campaigns/<uuid:campaign_id>/retry/", notification_views.notifications_campaign_retry, name="notifications-campaign-retry"),
+    path("notifications/campaigns/<uuid:campaign_id>/deliveries/", notification_views.notifications_campaign_deliveries, name="notifications-campaign-deliveries"),
+    path("notifications/campaigns/<uuid:campaign_id>/export/", notification_views.notifications_campaign_export, name="notifications-campaign-export"),
+    path("notifications/deliveries/failed/", notification_views.notifications_failed_deliveries, name="notifications-failed-deliveries"),
+    path("notifications/templates/", notification_views.notifications_templates_list, name="notifications-templates-list"),
+    path("notifications/templates/<int:tpl_id>/", notification_views.notifications_template_detail, name="notifications-template-detail"),
+    path("notifications/settings/", notification_views.notifications_settings_view, name="notifications-settings"),
+    path("notifications/push/subscribe/", notification_views.notifications_push_subscribe, name="notifications-push-subscribe"),
+    path("notifications/push/unsubscribe/", notification_views.notifications_push_unsubscribe, name="notifications-push-unsubscribe"),
 
     # Live Classes (Admin, Instructor, Student, Webhook)
     path("live-classes/admin/options/", live_views.admin_live_options, name="live-admin-options"),

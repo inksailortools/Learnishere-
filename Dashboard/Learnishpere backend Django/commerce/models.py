@@ -8,6 +8,36 @@ from django.db import models
 from django.utils import timezone
 
 
+class Category(models.Model):
+    name = models.CharField(max_length=120, unique=True)
+    slug = models.SlugField(max_length=140, unique=True, db_index=True)
+    previous_slugs = models.JSONField(default=list, blank=True)
+    description = models.TextField(blank=True, default="")
+    image_url = models.URLField(max_length=500, blank=True, default="")
+    icon_name = models.CharField(max_length=40, blank=True, default="folder")
+    display_order = models.PositiveIntegerField(default=0, db_index=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+
+    # SEO & Open Graph
+    seo_title = models.CharField(max_length=160, blank=True, default="")
+    seo_description = models.CharField(max_length=320, blank=True, default="")
+    seo_focus_keyword = models.CharField(max_length=120, blank=True, default="")
+    canonical_url = models.URLField(max_length=500, blank=True, default="")
+    og_title = models.CharField(max_length=160, blank=True, default="")
+    og_description = models.CharField(max_length=320, blank=True, default="")
+    og_image_url = models.URLField(max_length=500, blank=True, default="")
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("display_order", "name")
+        verbose_name_plural = "Categories"
+
+    def __str__(self):
+        return self.name
+
+
 class Course(models.Model):
     class Qualification(models.TextChoices):
         CERTIFICATION = "Certification", "Certification"
@@ -19,6 +49,13 @@ class Course(models.Model):
     slug = models.SlugField(unique=True, max_length=160)
     title = models.CharField(max_length=200)
     category = models.CharField(max_length=120)
+    category_ref = models.ForeignKey(
+        Category,
+        null=True,
+        blank=True,
+        related_name="courses",
+        on_delete=models.PROTECT,
+    )
     qualification = models.CharField(max_length=30, choices=Qualification.choices)
     description = models.TextField()
     overview = models.TextField(blank=True)
@@ -169,6 +206,8 @@ class MuxVideoAsset(models.Model):
 
 
 
+
+
     def __str__(self):
         return f"{self.filename or self.asset_id or self.upload_id} ({self.status})"
 
@@ -272,6 +311,8 @@ class CourseResourceDocument(models.Model):
 
 
 
+
+
     def __str__(self):
         return f"{self.title} ({self.filename})"
 
@@ -334,6 +375,13 @@ class Order(models.Model):
     total_amount = models.DecimalField(max_digits=12, decimal_places=2)
     coupon = models.ForeignKey(Coupon, null=True, blank=True, on_delete=models.SET_NULL)
     coupon_code = models.CharField(max_length=40, blank=True)
+    bundle = models.ForeignKey(
+        "CourseBundle",
+        null=True,
+        blank=True,
+        related_name="orders",
+        on_delete=models.PROTECT,
+    )
     terms_accepted_at = models.DateTimeField()
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -341,6 +389,8 @@ class Order(models.Model):
 
     class Meta:
         ordering = ("-created_at",)
+
+
 
 
         constraints = [
@@ -486,6 +536,8 @@ class VideoAuditLog(models.Model):
 
 
 
+
+
 class Refund(models.Model):
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -614,6 +666,8 @@ class StudentNotification(models.Model):
         ACHIEVEMENT = "achievement", "Achievement"
         CERTIFICATE = "certificate", "Certificate"
         COURSE = "course", "Course"
+        LIVE_CLASS = "live_class", "Live Class"
+        PAYMENT = "payment", "Payment"
         SECURITY = "security", "Security"
         SYSTEM = "system", "System"
 
@@ -622,17 +676,31 @@ class StudentNotification(models.Model):
         related_name="notifications",
         on_delete=models.CASCADE,
     )
+    campaign = models.ForeignKey(
+        "NotificationCampaign",
+        null=True,
+        blank=True,
+        related_name="in_app_notifications",
+        on_delete=models.SET_NULL,
+    )
     kind = models.CharField(max_length=24, choices=Kind.choices, default=Kind.SYSTEM)
+    category = models.CharField(max_length=40, blank=True, default="general")
+    priority = models.CharField(max_length=20, blank=True, default="normal")
     title = models.CharField(max_length=200)
     message = models.TextField()
     icon = models.CharField(max_length=40, blank=True, default="bell")
+    action_url = models.CharField(max_length=300, blank=True, default="")
     metadata = models.JSONField(default=dict, blank=True)
     dedupe_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
     is_read = models.BooleanField(default=False)
+    read_at = models.DateTimeField(null=True, blank=True)
+    clicked_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ("-created_at",)
+
+
 
 
         indexes = [
@@ -724,6 +792,8 @@ class CertificateAuditLog(models.Model):
         ordering = ("-created_at",)
 
 
+
+
 class LiveClass(models.Model):
     class Status(models.TextChoices):
         ACTIVE = "active", "Active"
@@ -773,6 +843,8 @@ class LiveClass(models.Model):
 
     class Meta:
         ordering = ("-created_at",)
+
+
 
     def __str__(self):
         return f"{self.title} ({self.course.title})"
@@ -957,6 +1029,8 @@ class LiveRecording(models.Model):
         ordering = ("-created_at",)
 
 
+
+
 class LiveClassAuditLog(models.Model):
     live_class = models.ForeignKey(
         LiveClass,
@@ -988,3 +1062,481 @@ class LiveClassAuditLog(models.Model):
 
 
 
+
+class NotificationCampaign(models.Model):
+    class Category(models.TextChoices):
+        GENERAL = "general", "General Announcement"
+        COURSE = "course", "Course Announcement"
+        ACADEMIC = "academic", "Academic Announcement"
+        LIVE_CLASS = "live_class", "Live Class Announcement"
+        ASSIGNMENT = "assignment", "Assignment Announcement"
+        QUIZ = "quiz", "Quiz / Examination Announcement"
+        PAYMENT = "payment", "Payment Announcement"
+        CERTIFICATE = "certificate", "Certificate Announcement"
+        SYSTEM = "system", "System Announcement"
+        EMERGENCY = "emergency", "Emergency Announcement"
+
+    class Priority(models.TextChoices):
+        NORMAL = "normal", "Normal"
+        IMPORTANT = "important", "Important"
+        URGENT = "urgent", "Urgent"
+        CRITICAL = "critical", "Critical"
+
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        SCHEDULED = "scheduled", "Scheduled"
+        PROCESSING = "processing", "Processing"
+        SENT = "sent", "Sent"
+        PARTIALLY_DELIVERED = "partially_delivered", "Partially Delivered"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    title = models.CharField(max_length=220)
+    message_html = models.TextField()
+    plain_text = models.TextField(blank=True, default="")
+    category = models.CharField(max_length=32, choices=Category.choices, default=Category.GENERAL, db_index=True)
+    priority = models.CharField(max_length=20, choices=Priority.choices, default=Priority.NORMAL, db_index=True)
+    is_announcement = models.BooleanField(default=True, db_index=True)
+    is_automated = models.BooleanField(default=False, db_index=True)
+    event_key = models.CharField(max_length=80, blank=True, default="", db_index=True)
+    banner_image_url = models.URLField(max_length=500, blank=True, default="")
+    thumbnail_url = models.URLField(max_length=500, blank=True, default="")
+    attachments = models.JSONField(default=list, blank=True)
+    action_url = models.CharField(max_length=300, blank=True, default="")
+    action_label = models.CharField(max_length=80, blank=True, default="")
+    channels = models.JSONField(default=list, blank=True)
+    audience_type = models.CharField(max_length=60, default="all_students", db_index=True)
+    audience_filters = models.JSONField(default=dict, blank=True)
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    scheduled_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    timezone_name = models.CharField(max_length=64, default="UTC")
+    sent_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="notification_campaigns",
+        on_delete=models.SET_NULL,
+    )
+    idempotency_key = models.CharField(max_length=140, blank=True, default="", db_index=True)
+    total_recipients = models.PositiveIntegerField(default=0)
+    delivered_count = models.PositiveIntegerField(default=0)
+    failed_count = models.PositiveIntegerField(default=0)
+    read_count = models.PositiveIntegerField(default=0)
+    click_count = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+        indexes = [
+            models.Index(fields=("status", "scheduled_at")),
+            models.Index(fields=("created_by", "-created_at")),
+        ]
+
+    def __str__(self):
+        return f"{self.title} ({self.status})"
+
+
+class NotificationDelivery(models.Model):
+    class Channel(models.TextChoices):
+        IN_APP = "in_app", "In-App"
+        EMAIL = "email", "Email"
+        PUSH = "push", "Browser Push"
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        QUEUED = "queued", "Queued"
+        PROCESSING = "processing", "Processing"
+        DELIVERED = "delivered", "Delivered"
+        READ = "read", "Read"
+        FAILED = "failed", "Failed"
+        BOUNCED = "bounced", "Bounced"
+        CANCELLED = "cancelled", "Cancelled"
+
+    campaign = models.ForeignKey(
+        NotificationCampaign,
+        related_name="deliveries",
+        on_delete=models.CASCADE,
+    )
+    recipient = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="notification_deliveries",
+        on_delete=models.CASCADE,
+    )
+    channel = models.CharField(max_length=16, choices=Channel.choices, db_index=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    provider_message_id = models.CharField(max_length=160, blank=True, default="")
+    failure_reason = models.CharField(max_length=500, blank=True, default="")
+    retry_count = models.PositiveSmallIntegerField(default=0)
+    last_retry_at = models.DateTimeField(null=True, blank=True)
+    delivered_at = models.DateTimeField(null=True, blank=True)
+    read_at = models.DateTimeField(null=True, blank=True)
+    clicked_at = models.DateTimeField(null=True, blank=True)
+    metadata = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+        constraints = [
+            models.UniqueConstraint(
+                fields=("campaign", "recipient", "channel"),
+                name="unique_campaign_recipient_channel",
+            )
+        ]
+        indexes = [
+            models.Index(fields=("status", "channel")),
+        ]
+
+
+class NotificationTemplate(models.Model):
+    key = models.CharField(max_length=80, unique=True)
+    name = models.CharField(max_length=160)
+    category = models.CharField(max_length=32, default=NotificationCampaign.Category.GENERAL)
+    subject_template = models.CharField(max_length=220)
+    body_html_template = models.TextField()
+    variables = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("name",)
+
+
+class NotificationSettings(models.Model):
+    default_channels = models.JSONField(default=list, blank=True)
+    default_reminder_intervals = models.JSONField(default=list, blank=True)
+    retention_days = models.PositiveIntegerField(default=365)
+    max_retries = models.PositiveSmallIntegerField(default=3)
+    retry_backoff_seconds = models.PositiveIntegerField(default=60)
+    allow_instructor_announcements = models.BooleanField(default=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+
+class PushSubscription(models.Model):
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="push_subscriptions",
+        on_delete=models.CASCADE,
+    )
+    endpoint = models.TextField()
+    p256dh = models.CharField(max_length=255, blank=True, default="")
+    auth = models.CharField(max_length=255, blank=True, default="")
+    user_agent = models.CharField(max_length=255, blank=True, default="")
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("user", "endpoint"), name="unique_user_push_endpoint")
+        ]
+
+
+class NotificationAuditLog(models.Model):
+    campaign = models.ForeignKey(
+        NotificationCampaign,
+        null=True,
+        blank=True,
+        related_name="audit_logs",
+        on_delete=models.CASCADE,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
+    action = models.CharField(max_length=60)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+
+
+class InstructorProfile(models.Model):
+    class InvitationStatus(models.TextChoices):
+        PENDING = "pending", "Invitation Pending"
+        ACCEPTED = "accepted", "Active"
+        EXPIRED = "expired", "Invitation Expired"
+        CANCELLED = "cancelled", "Cancelled"
+
+    user = models.OneToOneField(
+        settings.AUTH_USER_MODEL,
+        related_name="instructor_profile",
+        on_delete=models.CASCADE,
+    )
+    phone = models.CharField(max_length=32, blank=True, default="")
+    specialization = models.CharField(max_length=160, blank=True, default="")
+    qualifications = models.CharField(max_length=250, blank=True, default="")
+    years_experience = models.PositiveSmallIntegerField(default=0)
+    expertise = models.JSONField(default=list, blank=True)
+    designation = models.CharField(max_length=120, blank=True, default="Instructor")
+    invitation_status = models.CharField(
+        max_length=20,
+        choices=InvitationStatus.choices,
+        default=InvitationStatus.ACCEPTED,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"InstructorProfile({self.user.email})"
+
+
+class CourseInstructorAssignment(models.Model):
+    class Role(models.TextChoices):
+        PRIMARY = "primary", "Primary Instructor"
+        CO_INSTRUCTOR = "co_instructor", "Additional Instructor"
+
+    course = models.ForeignKey(
+        Course,
+        related_name="instructor_assignments",
+        on_delete=models.CASCADE,
+    )
+    instructor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="course_assignments",
+        on_delete=models.CASCADE,
+    )
+    role = models.CharField(max_length=20, choices=Role.choices, default=Role.PRIMARY)
+    assigned_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="assigned_instructor_courses",
+        on_delete=models.SET_NULL,
+    )
+    is_active = models.BooleanField(default=True, db_index=True)
+    assigned_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-assigned_at",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=("course", "instructor"),
+                name="unique_course_instructor_assignment",
+            )
+        ]
+
+
+class InstructorInvitation(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        ACCEPTED = "accepted", "Accepted"
+        EXPIRED = "expired", "Expired"
+        CANCELLED = "cancelled", "Cancelled"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    instructor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="instructor_invitations",
+        on_delete=models.CASCADE,
+    )
+    token_hash = models.CharField(max_length=128, unique=True, db_index=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    expires_at = models.DateTimeField()
+    accepted_at = models.DateTimeField(null=True, blank=True)
+    invited_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="sent_instructor_invitations",
+        on_delete=models.SET_NULL,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+
+
+class InstructorAuditLog(models.Model):
+    instructor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="instructor_audit_logs",
+        on_delete=models.SET_NULL,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="performed_instructor_audits",
+        on_delete=models.SET_NULL,
+    )
+    action = models.CharField(max_length=60)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+
+
+
+
+
+class CourseBundle(models.Model):
+    class Status(models.TextChoices):
+        DRAFT = "draft", "Draft"
+        PUBLISHED = "published", "Published"
+        SCHEDULED = "scheduled", "Scheduled"
+        UNPUBLISHED = "unpublished", "Unpublished"
+        ARCHIVED = "archived", "Archived"
+
+    name = models.CharField(max_length=200)
+    slug = models.SlugField(max_length=220, unique=True)
+    previous_slugs = models.JSONField(default=list, blank=True)
+    short_description = models.CharField(max_length=320, blank=True)
+    full_description = models.TextField(blank=True)
+    thumbnail_url = models.CharField(max_length=500, blank=True)
+    banner_image_url = models.CharField(max_length=500, blank=True)
+    badge_label = models.CharField(max_length=60, blank=True)
+    display_order = models.PositiveIntegerField(default=0)
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.DRAFT,
+        db_index=True,
+    )
+    featured = models.BooleanField(default=False, db_index=True)
+    scheduled_publish_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+
+    bundle_price = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    promotional_price = models.DecimalField(
+        max_digits=12,
+        decimal_places=2,
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(Decimal("0.01"))],
+    )
+    offer_starts_at = models.DateTimeField(null=True, blank=True)
+    offer_ends_at = models.DateTimeField(null=True, blank=True)
+    currency = models.CharField(max_length=3, default="INR")
+    allow_higher_than_individual = models.BooleanField(default=False)
+
+    # SEO & Open Graph
+    seo_title = models.CharField(max_length=160, blank=True)
+    seo_description = models.CharField(max_length=320, blank=True)
+    seo_focus_keyword = models.CharField(max_length=120, blank=True)
+    canonical_url = models.CharField(max_length=500, blank=True)
+    og_title = models.CharField(max_length=160, blank=True)
+    og_description = models.CharField(max_length=320, blank=True)
+    og_image_url = models.CharField(max_length=500, blank=True)
+
+    courses = models.ManyToManyField(
+        Course,
+        through="BundleCourse",
+        related_name="bundles",
+        blank=True,
+    )
+
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("display_order", "-updated_at", "name")
+        indexes = [
+            models.Index(fields=("status", "featured")),
+            models.Index(fields=("status", "scheduled_publish_at")),
+        ]
+
+    def __str__(self):
+        return self.name
+
+    def active_price(self, now=None):
+        now = now or timezone.now()
+        promo_active = (
+            self.promotional_price is not None
+            and (self.offer_starts_at is None or self.offer_starts_at <= now)
+            and (self.offer_ends_at is None or self.offer_ends_at > now)
+        )
+        return self.promotional_price if promo_active else self.bundle_price
+
+
+class BundleCourse(models.Model):
+    bundle = models.ForeignKey(
+        CourseBundle,
+        related_name="bundle_courses",
+        on_delete=models.CASCADE,
+    )
+    course = models.ForeignKey(
+        Course,
+        related_name="bundle_memberships",
+        on_delete=models.PROTECT,
+    )
+    display_order = models.PositiveIntegerField(default=0)
+    added_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("display_order", "id")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("bundle", "course"),
+                name="unique_course_per_bundle",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.bundle.name} -> {self.course.title}"
+
+
+class BundlePurchase(models.Model):
+    order = models.OneToOneField(
+        Order,
+        related_name="bundle_purchase",
+        on_delete=models.PROTECT,
+    )
+    bundle = models.ForeignKey(
+        CourseBundle,
+        related_name="purchases",
+        on_delete=models.PROTECT,
+    )
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="bundle_purchases",
+        on_delete=models.PROTECT,
+    )
+    bundle_name_snapshot = models.CharField(max_length=200)
+    bundle_slug_snapshot = models.SlugField(max_length=220)
+    original_total_snapshot = models.DecimalField(max_digits=12, decimal_places=2)
+    bundle_price_snapshot = models.DecimalField(max_digits=12, decimal_places=2)
+    discount_amount_snapshot = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    currency = models.CharField(max_length=3, default="INR")
+    included_courses_snapshot = models.JSONField(default=list, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=("bundle", "created_at")),
+            models.Index(fields=("student", "created_at")),
+        ]
+
+    def __str__(self):
+        return f"{self.bundle_name_snapshot} · {self.student.email}"

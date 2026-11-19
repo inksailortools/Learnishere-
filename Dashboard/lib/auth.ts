@@ -4,7 +4,7 @@ export type AuthUser = {
   id: number;
   email: string;
   full_name: string;
-  role: "student" | "super_admin";
+  role: "student" | "instructor" | "super_admin";
 };
 
 const apiBase =
@@ -37,6 +37,12 @@ export function loginLocation(returnTo: string) {
   return `${publicOrigin}/login?${params.toString()}`;
 }
 
-export function dashboardLocation(role: "student" | "admin") {
+export function dashboardLocation(role: "student" | "instructor" | "admin") {
   return `${publicOrigin}/dashboard/${role}`;
+}
+
+export function roleDashboardTarget(role: AuthUser["role"]): "student" | "instructor" | "admin" {
+  if (role === "super_admin") return "admin";
+  if (role === "instructor") return "instructor";
+  return "student";
 }

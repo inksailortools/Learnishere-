@@ -260,6 +260,8 @@ def course_data(course, *, detail=False):
         "slug": course.slug,
         "title": course.title,
         "category": course.category,
+        "category_id": course.category_ref_id,
+        "category_slug": course.category_ref.slug if course.category_ref else "",
         "qualification": course.qualification,
         "type": course.qualification,
         "description": course.description,
@@ -458,11 +460,30 @@ def order_data(order):
             active=True,
         ).values_list("course_id", flat=True)
     ) if items else set()
+    bundle_purchase = getattr(order, "bundle_purchase", None)
+    bundle_payload = None
+    if bundle_purchase is not None:
+        bundle_payload = {
+            "id": bundle_purchase.bundle_id,
+            "name": bundle_purchase.bundle_name_snapshot,
+            "slug": bundle_purchase.bundle_slug_snapshot,
+            "original_total": money(bundle_purchase.original_total_snapshot),
+            "bundle_price": money(bundle_purchase.bundle_price_snapshot),
+            "included_courses": bundle_purchase.included_courses_snapshot or [],
+        }
+    elif order.bundle_id:
+        bundle_payload = {
+            "id": order.bundle_id,
+            "name": order.bundle.name,
+            "slug": order.bundle.slug,
+        }
     return {
         "id": str(order.pk),
         "status": order.status,
         "is_test_purchase": is_test,
         "payment_mode": "TEST" if is_test else "LIVE",
+        "order_type": "bundle" if (order.bundle_id or bundle_purchase) else "course",
+        "bundle": bundle_payload,
         "enrollment_status": "Active" if (items and len(active_enrollments) == len(items)) else ("Partial" if active_enrollments else "Pending"),
         "currency": order.currency,
         "subtotal": money(order.subtotal),
@@ -1004,7 +1025,8 @@ def _refresh_refund_status(order):
     refunded = order.refunds.filter(status=Refund.Status.PROCESSED).aggregate(total=Sum("amount"))["total"] or Decimal("0.00")
     if refunded >= order.total_amount:
         order.status = Order.Status.REFUNDED
-        order.enrollments.update(active=False)
+        # Revoke only enrollments granted by this order (preserves pre-existing individual course ownership)
+        Enrollment.objects.filter(order_item__order=order).update(active=False)
     elif refunded > 0:
         order.status = Order.Status.PARTIALLY_REFUNDED
     order.save(update_fields=("status", "updated_at"))
@@ -1051,7 +1073,7 @@ def cancel_order(request, order_id):
 def my_courses(request):
     enrollments = (
         Enrollment.objects.filter(student=request.user, active=True)
-        .select_related("course")
+        .select_related("course", "order_item__order__bundle_purchase")
         .prefetch_related(
             "course__modules__lessons__mux_video",
             "course__modules__lessons__documents",
@@ -1115,10 +1137,14 @@ def my_courses(request):
             )
         course_progress_pct = round((completed_lessons / total_lessons) * 100) if total_lessons > 0 else 0
         serialized = course_data(course, detail=True)
+        order_item = getattr(enrollment, "order_item", None)
+        bundle_purchase = getattr(order_item.order, "bundle_purchase", None) if order_item and order_item.order_id else None
         serialized.update(
             {
                 "enrollment_id": enrollment.pk,
                 "enrolled_at": enrollment.enrolled_at.isoformat(),
+                "bundle_name": bundle_purchase.bundle_name_snapshot if bundle_purchase else None,
+                "bundle_slug": bundle_purchase.bundle_slug_snapshot if bundle_purchase else None,
                 "progress_percentage": course_progress_pct,
                 "completed_lessons_count": completed_lessons,
                 "total_lessons_count": total_lessons,
@@ -1132,7 +1158,30 @@ def my_courses(request):
             }
         )
         results.append(serialized)
-    return JsonResponse({"results": results})
+    from .models import BundlePurchase
+    purchased_bundles = [
+        {
+            "id": bp.bundle_id,
+            "order_id": str(bp.order_id),
+            "name": bp.bundle_name_snapshot,
+            "slug": bp.bundle_slug_snapshot,
+            "purchased_at": bp.created_at.isoformat(),
+            "bundle_price": money(bp.bundle_price_snapshot),
+            "original_total": money(bp.original_total_snapshot),
+            "currency": bp.currency,
+            "order_status": bp.order.status,
+            "included_courses": bp.included_courses_snapshot or [],
+        }
+        for bp in BundlePurchase.objects.filter(
+            student=request.user,
+            order__status__in=(
+                Order.Status.PAID,
+                Order.Status.TEST_SUCCESS,
+                Order.Status.PARTIALLY_REFUNDED,
+            ),
+        ).select_related("order")
+    ]
+    return JsonResponse({"results": results, "bundles": purchased_bundles})
 
 
 @require_GET
@@ -1216,7 +1265,16 @@ ADMIN_COURSE_FIELDS = {
 
 
 def _apply_course_fields(course, data):
+    from .models import Category
     allowed = ADMIN_COURSE_FIELDS | {"selling_price", "list_price", "promotional_price"}
+    if "category_id" in data and data["category_id"] not in (None, ""):
+        cat = Category.objects.filter(pk=data["category_id"]).first()
+        if cat is None:
+            return error("Selected category was not found.")
+        if not cat.is_active and course.category_ref_id != cat.pk:
+            return error("Inactive categories cannot be assigned to courses.")
+        course.category_ref = cat
+        course.category = cat.name
     for key, value in data.items():
         if key not in allowed:
             continue
@@ -3172,7 +3230,17 @@ def student_achievements_list(request):
 @require_GET
 @authenticated_student
 def student_notifications_list(request):
-    items = list(StudentNotification.objects.filter(student=request.user)[:30])
+    qs = StudentNotification.objects.filter(student=request.user)
+    read_filter = (request.GET.get("filter") or "").strip().lower()
+    if read_filter == "unread":
+        qs = qs.filter(is_read=False)
+    elif read_filter == "read":
+        qs = qs.filter(is_read=True)
+    kind_filter = (request.GET.get("kind") or request.GET.get("category") or "").strip().lower()
+    if kind_filter and kind_filter != "all":
+        qs = qs.filter(Q(kind=kind_filter) | Q(category=kind_filter))
+
+    items = list(qs[:60])
     unread_count = StudentNotification.objects.filter(student=request.user, is_read=False).count()
     return JsonResponse(
         {
@@ -3181,11 +3249,16 @@ def student_notifications_list(request):
                 {
                     "id": n.pk,
                     "kind": n.kind,
+                    "category": n.category,
+                    "priority": n.priority,
                     "title": n.title,
                     "message": n.message,
                     "icon": n.icon,
+                    "action_url": n.action_url,
                     "metadata": n.metadata,
                     "is_read": n.is_read,
+                    "read_at": n.read_at.isoformat() if n.read_at else None,
+                    "clicked_at": n.clicked_at.isoformat() if n.clicked_at else None,
                     "created_at": n.created_at.isoformat(),
                 }
                 for n in items
@@ -3197,14 +3270,64 @@ def student_notifications_list(request):
 @require_POST
 @authenticated_student
 def student_notifications_mark_read(request):
+    from .models import NotificationDelivery
+    from .notifications_engine import refresh_campaign_counters
+
     data = json_body(request) or {}
     notif_id = data.get("notification_id")
+    now = timezone.now()
+    qs = StudentNotification.objects.filter(student=request.user, is_read=False)
     if notif_id:
-        StudentNotification.objects.filter(student=request.user, pk=notif_id).update(is_read=True)
-    else:
-        StudentNotification.objects.filter(student=request.user, is_read=False).update(is_read=True)
+        qs = qs.filter(pk=notif_id)
+
+    affected_campaign_ids = list(
+        qs.filter(campaign__isnull=False).values_list("campaign_id", flat=True).distinct()
+    )
+    qs.update(is_read=True, read_at=now)
+
+    if affected_campaign_ids:
+        NotificationDelivery.objects.filter(
+            campaign_id__in=affected_campaign_ids,
+            recipient=request.user,
+            channel=NotificationDelivery.Channel.IN_APP,
+            status=NotificationDelivery.Status.DELIVERED,
+        ).update(status=NotificationDelivery.Status.READ, read_at=now)
+        from .models import NotificationCampaign
+        for camp in NotificationCampaign.objects.filter(pk__in=affected_campaign_ids):
+            refresh_campaign_counters(camp)
+
     unread_count = StudentNotification.objects.filter(student=request.user, is_read=False).count()
     return JsonResponse({"unread_count": unread_count})
+
+
+@require_POST
+@authenticated_student
+def student_notifications_track_click(request, notif_id):
+    from .models import NotificationCampaign, NotificationDelivery
+    from .notifications_engine import refresh_campaign_counters
+
+    notif = StudentNotification.objects.filter(student=request.user, pk=notif_id).first()
+    if notif is None:
+        return error("Notification not found.", 404)
+    now = timezone.now()
+    if not notif.is_read:
+        notif.is_read = True
+        notif.read_at = now
+    if not notif.clicked_at:
+        notif.clicked_at = now
+    notif.save(update_fields=["is_read", "read_at", "clicked_at"])
+
+    if notif.campaign_id:
+        NotificationDelivery.objects.filter(
+            campaign_id=notif.campaign_id,
+            recipient=request.user,
+            channel=NotificationDelivery.Channel.IN_APP,
+        ).update(status=NotificationDelivery.Status.READ, read_at=notif.read_at or now, clicked_at=notif.clicked_at)
+        camp = NotificationCampaign.objects.filter(pk=notif.campaign_id).first()
+        if camp:
+            refresh_campaign_counters(camp)
+
+    return JsonResponse({"clicked": True, "unread_count": StudentNotification.objects.filter(student=request.user, is_read=False).count()})
 
 
 def _admin_achievement_data(defn: AchievementDefinition) -> dict:

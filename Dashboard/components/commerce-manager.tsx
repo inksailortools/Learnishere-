@@ -61,6 +61,14 @@ type CommerceOrder = {
   status: string;
   is_test_purchase?: boolean;
   payment_mode?: "TEST" | "LIVE";
+  order_type?: "bundle" | "course";
+  bundle?: {
+    id: number;
+    name: string;
+    slug: string;
+    original_total?: string;
+    bundle_price?: string;
+  } | null;
   enrollment_status?: string;
   currency: string;
   total_amount: string;
@@ -689,9 +697,20 @@ export default function CommerceManager({ section }: { section: CommerceSection 
                 </div>
                 <div className="mt-3 flex flex-wrap items-center justify-between gap-3 border-t border-white/[.08] pt-3">
                   <div>
-                    <p className="text-xs font-bold">
-                      Course purchased: {order.items.map((item) => item.title).join(", ")}
-                    </p>
+                    {order.bundle ? (
+                      <div className="space-y-1">
+                        <span className="inline-block rounded-full border border-indigo-400/35 bg-indigo-400/15 px-2.5 py-0.5 text-[10px] font-bold text-indigo-200">
+                          Course Bundle · {order.bundle.name}
+                        </span>
+                        <p className="text-xs font-bold">
+                          Included courses: {order.items.map((item) => item.title).join(", ")}
+                        </p>
+                      </div>
+                    ) : (
+                      <p className="text-xs font-bold">
+                        Course purchased: {order.items.map((item) => item.title).join(", ")}
+                      </p>
+                    )}
                     <p className="mt-1 text-[10px] text-white/45">
                       {isTest
                         ? "Test Purchase – No Payment Collected (Original price shown)"

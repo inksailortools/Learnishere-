@@ -563,6 +563,7 @@ class MuxAndS3IntegrationTests(TestCase):
         cls.signing_key_b64 = base64.b64encode(pem).decode("ascii")
 
     def setUp(self):
+        from .models import OrderItem, Refund
         self.admin = User.objects.create_user(
             email="mux-admin@example.com",
             full_name="Mux Admin",
@@ -1360,6 +1361,7 @@ class TestPurchaseModeTests(TestCase):
 
 class LiveClassesTests(TestCase):
     def setUp(self):
+        from .models import OrderItem, Refund
         self.admin = User.objects.create_user(
             email="live.admin@example.com",
             full_name="Live Admin",
@@ -1726,6 +1728,800 @@ class LiveClassesTests(TestCase):
         )
         self.assertEqual(patch_res.status_code, 200)
         self.assertFalse(patch_res.json()["is_active"])
+
+
+class EnterpriseNotificationSystemTests(TestCase):
+    def setUp(self):
+        from .models import OrderItem, Refund
+        self.admin = User.objects.create_user(
+            email="notifadmin@example.com",
+            password="StrongPassword123!",
+            full_name="Notif Admin",
+            role=User.Role.SUPER_ADMIN,
+            is_email_verified=True,
+        )
+        self.instructor = User.objects.create_user(
+            email="notifinst@example.com",
+            password="StrongPassword123!",
+            full_name="Notif Instructor",
+            role=User.Role.INSTRUCTOR,
+            is_email_verified=True,
+        )
+        self.student_enrolled = User.objects.create_user(
+            email="notifstu1@example.com",
+            password="StrongPassword123!",
+            full_name="Enrolled Learner",
+            role=User.Role.STUDENT,
+            is_email_verified=True,
+        )
+        self.student_other = User.objects.create_user(
+            email="notifstu2@example.com",
+            password="StrongPassword123!",
+            full_name="Other Learner",
+            role=User.Role.STUDENT,
+            is_email_verified=True,
+        )
+        self.course = Course.objects.create(
+            slug="notif-course",
+            title="Notification Mastery",
+            category="Systems",
+            qualification=Course.Qualification.CERTIFICATION,
+            description="Course for notification testing",
+            instructor_name=self.instructor.full_name,
+            published=True,
+        )
+        Enrollment.objects.create(student=self.student_enrolled, course=self.course, active=True)
+
+        self.admin_client = Client()
+        self.admin_client.force_login(self.admin)
+        self.inst_client = Client()
+        self.inst_client.force_login(self.instructor)
+        self.stu_client = Client()
+        self.stu_client.force_login(self.student_enrolled)
+        self.other_client = Client()
+        self.other_client.force_login(self.student_other)
+
+    def test_announcement_lifecycle_rbac_tracking_and_scheduler(self):
+        from datetime import timedelta
+        from .models import NotificationCampaign, NotificationDelivery, StudentNotification
+        from .notifications_engine import process_due_campaigns
+
+        # 1. Student blocked from admin/instructor notification APIs
+        self.assertEqual(self.stu_client.get("/api/notifications/dashboard/").status_code, 403)
+        self.assertEqual(self.stu_client.post("/api/notifications/campaigns/").status_code, 403)
+
+        # 2. Instructor cannot send institute-wide all_students announcement
+        bad_inst = self.inst_client.post(
+            "/api/notifications/campaigns/",
+            data=json.dumps({
+                "title": "Global Broadcast",
+                "message_html": "<p>Unauthorized</p>",
+                "audience_type": "all_students",
+                "action": "send",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_inst.status_code, 403)
+
+        # 3. Instructor CAN send to enrolled students of their assigned course (and XSS script stripped)
+        good_inst = self.inst_client.post(
+            "/api/notifications/campaigns/",
+            data=json.dumps({
+                "title": "Course Update",
+                "message_html": "<p>Hello class!</p><script>alert(1)</script>",
+                "category": "course",
+                "channels": ["in_app"],
+                "audience_type": "specific_courses",
+                "audience_filters": {"course_ids": [self.course.pk]},
+                "action": "send",
+                "idempotency_key": "inst-camp-1",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(good_inst.status_code, 201)
+        camp_id = good_inst.json()["campaign"]["id"]
+        self.assertEqual(good_inst.json()["campaign"]["total_recipients"], 1)
+        self.assertEqual(good_inst.json()["campaign"]["delivered_count"], 1)
+        self.assertNotIn("<script>", good_inst.json()["campaign"]["message_html"])
+
+        # Idempotency prevents duplicate send
+        dup_inst = self.inst_client.post(
+            "/api/notifications/campaigns/",
+            data=json.dumps({
+                "title": "Course Update",
+                "message_html": "<p>Hello class!</p>",
+                "audience_type": "specific_courses",
+                "audience_filters": {"course_ids": [self.course.pk]},
+                "action": "send",
+                "idempotency_key": "inst-camp-1",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(dup_inst.status_code, 200)
+        self.assertTrue(dup_inst.json()["duplicate"])
+
+        # Unenrolled student did NOT receive it; enrolled student DID
+        self.assertEqual(self.other_client.get("/api/enrollments/notifications/").json()["unread_count"], 0)
+        stu_list = self.stu_client.get("/api/enrollments/notifications/")
+        self.assertEqual(stu_list.status_code, 200)
+        self.assertEqual(stu_list.json()["unread_count"], 1)
+        notif_id = stu_list.json()["notifications"][0]["id"]
+
+        # Student marks read & clicks -> updates campaign read_count & click_count
+        self.assertEqual(
+            self.stu_client.post(
+                f"/api/enrollments/notifications/{notif_id}/click/"
+            ).status_code,
+            200,
+        )
+        camp = NotificationCampaign.objects.get(pk=camp_id)
+        self.assertEqual(camp.read_count, 1)
+        self.assertEqual(camp.click_count, 1)
+
+        # 4. Admin draft -> edit -> duplicate -> scheduled auto-dispatch
+        draft = self.admin_client.post(
+            "/api/notifications/campaigns/",
+            data=json.dumps({
+                "title": "Scheduled Maintenance",
+                "message_html": "<p>System maintenance tonight.</p>",
+                "category": "system",
+                "channels": ["in_app"],
+                "audience_type": "all_students",
+                "action": "draft",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(draft.status_code, 201)
+        d_id = draft.json()["campaign"]["id"]
+
+        dup = self.admin_client.post(f"/api/notifications/campaigns/{d_id}/duplicate/")
+        self.assertEqual(dup.status_code, 201)
+
+        # Schedule for past-due via DB to simulate scheduler wakeup
+        past_due = NotificationCampaign.objects.get(pk=d_id)
+        past_due.status = NotificationCampaign.Status.SCHEDULED
+        past_due.scheduled_at = timezone.now() - timedelta(minutes=1)
+        past_due.save()
+        processed = process_due_campaigns()
+        self.assertGreaterEqual(processed, 1)
+        past_due.refresh_from_db()
+        self.assertEqual(past_due.status, NotificationCampaign.Status.SENT)
+
+        # Dashboard & CSV export return 200
+        self.assertEqual(self.admin_client.get("/api/notifications/dashboard/?range=30d").status_code, 200)
+        self.assertEqual(self.admin_client.get(f"/api/notifications/campaigns/{camp_id}/export/").status_code, 200)
+
+
+class AdminReportsTests(TestCase):
+    def setUp(self):
+        from .models import OrderItem, Refund
+        self.admin = User.objects.create_user(
+            email="repadmin@example.com",
+            password="StrongPassword123!",
+            full_name="Report Admin",
+            role=User.Role.SUPER_ADMIN,
+            is_staff=True,
+            is_email_verified=True,
+        )
+        self.student = User.objects.create_user(
+            email="repstu@example.com",
+            password="StrongPassword123!",
+            full_name="Report Student",
+            role=User.Role.STUDENT,
+            is_email_verified=True,
+        )
+        self.course = Course.objects.create(
+            slug="rep-course",
+            title="Report Mastery",
+            category="Analytics",
+            qualification=Course.Qualification.CERTIFICATION,
+            description="Course for reports",
+            instructor_name="Dr. Report",
+            published=True,
+        )
+        self.enr = Enrollment.objects.create(student=self.student, course=self.course, active=True)
+
+        self.paid_order = Order.objects.create(
+            student=self.student,
+            status=Order.Status.PAID,
+            currency="INR",
+            subtotal=Decimal("5000.00"),
+            discount_amount=Decimal("500.00"),
+            total_amount=Decimal("4500.00"),
+            coupon_code="SAVE500",
+            terms_accepted_at=timezone.now(),
+        )
+        OrderItem.objects.create(
+            order=self.paid_order,
+            course=self.course,
+            course_title=self.course.title,
+            unit_price=Decimal("4500.00"),
+            currency="INR",
+        )
+        Order.objects.create(
+            student=self.student,
+            status=Order.Status.PENDING,
+            currency="INR",
+            subtotal=Decimal("2000.00"),
+            total_amount=Decimal("2000.00"),
+            terms_accepted_at=timezone.now(),
+        )
+        Refund.objects.create(
+            order=self.paid_order,
+            amount=Decimal("500.00"),
+            status=Refund.Status.PROCESSED,
+            reason="Partial adjustment",
+        )
+
+        self.admin_client = Client()
+        self.admin_client.force_login(self.admin)
+        self.stu_client = Client()
+        self.stu_client.force_login(self.student)
+
+    def test_reports_permissions_calculations_and_exports(self):
+        # 1. Student blocked
+        self.assertEqual(self.stu_client.get("/api/admin/reports/overview/").status_code, 403)
+        self.assertEqual(self.stu_client.get("/api/admin/reports/export/pdf/?report_type=revenue").status_code, 403)
+
+        # 2. Invalid custom date range rejected
+        bad_date = self.admin_client.get(
+            "/api/admin/reports/overview/?period=custom&start_date=2026-11-10&end_date=2026-11-01"
+        )
+        self.assertEqual(bad_date.status_code, 400)
+
+        # 3. Overview & Revenue accuracy (pending order excluded, refund subtracted)
+        ov = self.admin_client.get("/api/admin/reports/overview/?period=30d")
+        self.assertEqual(ov.status_code, 200)
+        self.assertEqual(ov.json()["kpis"]["financial"]["gross_revenue"], 4500.0)
+        self.assertEqual(ov.json()["kpis"]["financial"]["net_revenue"], 4000.0)
+
+        rev = self.admin_client.get("/api/admin/reports/revenue/?period=30d")
+        self.assertEqual(rev.status_code, 200)
+        self.assertEqual(rev.json()["summary"]["gross_revenue"], 4500.0)
+        self.assertEqual(rev.json()["summary"]["total_refunds"], 500.0)
+        self.assertEqual(rev.json()["summary"]["net_revenue"], 4000.0)
+        self.assertEqual(rev.json()["summary"]["pending_orders"], 1)
+
+        # 4. Student Progress, Attendance, Notifications endpoints return 200
+        self.assertEqual(self.admin_client.get("/api/admin/reports/student-progress/?period=30d").status_code, 200)
+        self.assertEqual(self.admin_client.get("/api/admin/reports/attendance/?period=30d").status_code, 200)
+        self.assertEqual(self.admin_client.get("/api/admin/reports/notifications/?period=30d").status_code, 200)
+
+        # 5. CSV & PDF exports
+        csv_res = self.admin_client.get("/api/admin/reports/export/csv/?report_type=revenue&period=30d")
+        self.assertEqual(csv_res.status_code, 200)
+        csv_body = b"".join(csv_res.streaming_content).decode("utf-8")
+        self.assertIn("Report Mastery", csv_body)
+
+        pdf_res = self.admin_client.get("/api/admin/reports/export/pdf/?report_type=revenue&period=30d")
+        self.assertEqual(pdf_res.status_code, 200)
+        self.assertTrue(pdf_res.content.startswith(b"%PDF-"))
+
+
+class InstructorPortalAndManagementTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            email="instadmin@example.com",
+            password="StrongPassword123!",
+            full_name="Inst Admin",
+            role=User.Role.SUPER_ADMIN,
+            is_staff=True,
+            is_email_verified=True,
+        )
+        self.student = User.objects.create_user(
+            email="inststu1@example.com",
+            password="StrongPassword123!",
+            full_name="Inst Student",
+            role=User.Role.STUDENT,
+            is_email_verified=True,
+        )
+        self.other_student = User.objects.create_user(
+            email="inststu2@example.com",
+            password="StrongPassword123!",
+            full_name="Other Student",
+            role=User.Role.STUDENT,
+            is_email_verified=True,
+        )
+        self.assigned_course = Course.objects.create(
+            slug="inst-assigned-course",
+            title="Assigned Course",
+            category="Engineering",
+            qualification=Course.Qualification.CERTIFICATION,
+            description="Assigned course",
+            published=True,
+        )
+        self.unassigned_course = Course.objects.create(
+            slug="inst-unassigned-course",
+            title="Unassigned Course",
+            category="Design",
+            qualification=Course.Qualification.CERTIFICATION,
+            description="Unassigned course",
+            published=True,
+        )
+        Enrollment.objects.create(student=self.student, course=self.assigned_course, active=True)
+        Enrollment.objects.create(student=self.other_student, course=self.unassigned_course, active=True)
+
+        self.admin_client = Client()
+        self.admin_client.force_login(self.admin)
+        self.stu_client = Client()
+        self.stu_client.force_login(self.student)
+
+    def test_admin_instructor_invitation_assignment_and_portal_rbac(self):
+        # 1. Student blocked from admin & instructor endpoints
+        self.assertEqual(self.stu_client.get("/api/admin/instructors/").status_code, 403)
+        self.assertEqual(self.stu_client.get("/api/instructor/overview/").status_code, 403)
+
+        # 2. Admin creates & invites instructor with assigned_course
+        create_res = self.admin_client.post(
+            "/api/admin/instructors/",
+            data=json.dumps({
+                "first_name": "Kavya",
+                "last_name": "Menon",
+                "email": "kavya@example.com",
+                "specialization": "Distributed Systems",
+                "course_ids": [self.assigned_course.pk],
+                "send_invitation": True,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        inst_id = create_res.json()["instructor"]["id"]
+        invite_url = create_res.json()["invitation_url"]
+        token = invite_url.split("token=")[-1]
+
+        # Duplicate email blocked
+        dup_res = self.admin_client.post(
+            "/api/admin/instructors/",
+            data=json.dumps({"full_name": "Dup", "email": "kavya@example.com"}),
+            content_type="application/json",
+        )
+        self.assertEqual(dup_res.status_code, 409)
+
+        # 3. Validate & accept invitation token (single-use)
+        val_res = self.client.get(f"/api/auth/instructor-invitation/?token={token}")
+        self.assertEqual(val_res.status_code, 200)
+        acc_res = self.client.post(
+            "/api/auth/instructor-invitation/",
+            data=json.dumps({"token": token, "password": "InstructorStrongPassword123!"}),
+            content_type="application/json",
+        )
+        self.assertEqual(acc_res.status_code, 200)
+        # Reusing token fails
+        self.assertEqual(
+            self.client.get(f"/api/auth/instructor-invitation/?token={token}").status_code,
+            404,
+        )
+
+        # 4. Instructor logs in & accesses scoped portal APIs
+        inst_user = User.objects.get(pk=inst_id)
+        inst_client = Client()
+        inst_client.force_login(inst_user)
+
+        self.assertEqual(inst_client.get("/api/admin/instructors/").status_code, 403)
+        self.assertEqual(inst_client.get("/api/instructor/overview/").status_code, 200)
+
+        courses_res = inst_client.get("/api/instructor/courses/")
+        self.assertEqual(courses_res.status_code, 200)
+        self.assertEqual(len(courses_res.json()["results"]), 1)
+        self.assertEqual(courses_res.json()["results"][0]["id"], self.assigned_course.pk)
+
+        # Cannot access unassigned course or unrelated student
+        self.assertEqual(inst_client.get(f"/api/instructor/courses/{self.unassigned_course.pk}/").status_code, 403)
+        self.assertEqual(inst_client.get(f"/api/instructor/students/{self.other_student.pk}/progress/").status_code, 403)
+
+        # Can access enrolled student in assigned course
+        self.assertEqual(inst_client.get(f"/api/instructor/students/{self.student.pk}/progress/").status_code, 200)
+        self.assertEqual(inst_client.get("/api/instructor/analytics/").status_code, 200)
+
+        # 5. Admin can deactivate & reactivate instructor
+        self.assertEqual(self.admin_client.post(f"/api/admin/instructors/{inst_id}/deactivate/").status_code, 200)
+        self.assertEqual(inst_client.get("/api/instructor/overview/").status_code, 401)
+        self.assertEqual(self.admin_client.post(f"/api/admin/instructors/{inst_id}/activate/").status_code, 200)
+
+
+class CategoriesManagementTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            email="catadmin@example.com",
+            password="StrongPassword123!",
+            full_name="Cat Admin",
+            role=User.Role.SUPER_ADMIN,
+            is_staff=True,
+            is_email_verified=True,
+        )
+        self.student = User.objects.create_user(
+            email="catstu@example.com",
+            password="StrongPassword123!",
+            full_name="Cat Student",
+            role=User.Role.STUDENT,
+            is_email_verified=True,
+        )
+        self.admin_client = Client()
+        self.admin_client.force_login(self.admin)
+        self.stu_client = Client()
+        self.stu_client.force_login(self.student)
+
+    def test_category_crud_seo_course_integration_public_visibility_and_safe_delete(self):
+        from .models import Category
+
+        # 1. Student blocked from admin categories
+        self.assertEqual(self.stu_client.get("/api/admin/categories/").status_code, 403)
+        self.assertEqual(self.stu_client.post("/api/admin/categories/").status_code, 403)
+
+        # 2. Admin creates two categories
+        c1 = self.admin_client.post(
+            "/api/admin/categories/",
+            data=json.dumps({
+                "name": "Cloud Engineering",
+                "description": "Cloud & DevOps",
+                "seo_title": "Cloud Engineering Courses",
+                "display_order": 1,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(c1.status_code, 201)
+        c1_id = c1.json()["category"]["id"]
+        self.assertEqual(c1.json()["category"]["slug"], "cloud-engineering")
+
+        # Duplicate name/slug rejected
+        dup = self.admin_client.post(
+            "/api/admin/categories/",
+            data=json.dumps({"name": "Cloud Engineering"}),
+            content_type="application/json",
+        )
+        self.assertEqual(dup.status_code, 409)
+
+        c2 = self.admin_client.post(
+            "/api/admin/categories/",
+            data=json.dumps({"name": "Platform Security", "display_order": 2}),
+            content_type="application/json",
+        )
+        self.assertEqual(c2.status_code, 201)
+        c2_id = c2.json()["category"]["id"]
+
+        # 3. Create course linked to c1
+        course_res = self.admin_client.post(
+            "/api/admin/courses/create/",
+            data=json.dumps({
+                "slug": "cloud-101",
+                "title": "Cloud 101",
+                "category_id": c1_id,
+                "category": "Cloud Engineering",
+                "qualification": Course.Qualification.CERTIFICATION,
+                "description": "Intro to cloud",
+                "published": True,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(course_res.status_code, 201)
+        course_id = course_res.json()["course"]["id"]
+
+        # 4. Update c1 name & slug -> course.category synced & previous_slugs tracked
+        upd = self.admin_client.patch(
+            f"/api/admin/categories/{c1_id}/",
+            data=json.dumps({"name": "Cloud & DevOps", "slug": "cloud-devops"}),
+            content_type="application/json",
+        )
+        self.assertEqual(upd.status_code, 200)
+        self.assertIn("cloud-engineering", upd.json()["category"]["previous_slugs"])
+        self.assertEqual(Course.objects.get(pk=course_id).category, "Cloud & DevOps")
+
+        # 5. Deactivate c2 -> hidden from public /api/categories/
+        self.assertEqual(self.admin_client.post(f"/api/admin/categories/{c2_id}/toggle-status/").status_code, 200)
+        pub = self.client.get("/api/categories/")
+        self.assertEqual(pub.status_code, 200)
+        pub_slugs = [x["slug"] for x in pub.json()["results"]]
+        self.assertIn("cloud-devops", pub_slugs)
+        self.assertNotIn("platform-security", pub_slugs)
+
+        # Reactivate c2, then safe-delete c1 by reassigning to c2
+        self.admin_client.post(f"/api/admin/categories/{c2_id}/toggle-status/")
+        blocked_del = self.admin_client.delete(f"/api/admin/categories/{c1_id}/")
+        self.assertEqual(blocked_del.status_code, 409)
+
+        safe_del = self.admin_client.delete(
+            f"/api/admin/categories/{c1_id}/",
+            data=json.dumps({"reassign_to_id": c2_id}),
+            content_type="application/json",
+        )
+        self.assertEqual(safe_del.status_code, 200)
+        self.assertEqual(safe_del.json()["reassigned_count"], 1)
+        self.assertEqual(Course.objects.get(pk=course_id).category_ref_id, c2_id)
+        self.assertFalse(Category.objects.filter(pk=c1_id).exists())
+
+
+class CourseBundlesTests(TestCase):
+    def setUp(self):
+        from django.utils import timezone
+
+        self.admin = User.objects.create_user(
+            email="bundle-admin@example.com",
+            password="StrongPassword123!",
+            full_name="Bundle Admin",
+            role=User.Role.SUPER_ADMIN,
+            is_staff=True,
+            is_superuser=True,
+            is_active=True,
+            is_email_verified=True,
+        )
+        self.student = User.objects.create_user(
+            email="bundle-student@example.com",
+            password="StrongPassword123!",
+            full_name="Bundle Student",
+            role=User.Role.STUDENT,
+            is_active=True,
+            is_email_verified=True,
+        )
+        self.admin_client = Client()
+        self.admin_client.force_login(self.admin)
+        self.student_client = Client()
+        self.student_client.force_login(self.student)
+
+        self.c1 = Course.objects.create(
+            slug="bundle-course-1",
+            title="Course One",
+            category="Development",
+            qualification=Course.Qualification.CERTIFICATION,
+            description="Course One Desc",
+            selling_price=Decimal("1999.00"),
+            published=True,
+            available=True,
+            purchase_eligible=True,
+        )
+        self.c2 = Course.objects.create(
+            slug="bundle-course-2",
+            title="Course Two",
+            category="Development",
+            qualification=Course.Qualification.CERTIFICATION,
+            description="Course Two Desc",
+            selling_price=Decimal("1999.00"),
+            published=True,
+            available=True,
+            purchase_eligible=True,
+        )
+        self.c3 = Course.objects.create(
+            slug="bundle-course-3",
+            title="Course Three",
+            category="Design",
+            qualification=Course.Qualification.CERTIFICATION,
+            description="Course Three Desc",
+            selling_price=Decimal("1999.00"),
+            published=True,
+            available=True,
+            purchase_eligible=True,
+        )
+
+    def test_bundle_lifecycle_checkout_razorpay_webhook_refund_and_analytics(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        from django.core.management import call_command
+        from django.test import override_settings
+        from django.utils import timezone
+        from .models import BundlePurchase, Coupon, CourseBundle, Enrollment, Order
+
+        # 0. No bundles exist -> public API returns empty list with no-store cache header
+        empty_pub = self.client.get("/api/bundles/")
+        self.assertEqual(empty_pub.status_code, 200)
+        self.assertEqual(empty_pub.json()["results"], [])
+        self.assertIn("no-store", empty_pub.headers.get("Cache-Control", ""))
+
+        # 1. Student blocked from admin endpoints
+        self.assertEqual(self.student_client.get("/api/admin/bundles/").status_code, 403)
+
+        # 2. Validation: price > original total rejected
+        bad_res = self.admin_client.post(
+            "/api/admin/bundles/",
+            data=json.dumps({
+                "name": "Overpriced Bundle",
+                "slug": "overpriced-bundle",
+                "short_description": "Test",
+                "course_ids": [self.c1.pk],
+                "bundle_price": "2500.00",
+                "status": "draft",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(bad_res.status_code, 400)
+
+        # 3. Create valid bundle with ordered courses & SEO
+        create_res = self.admin_client.post(
+            "/api/admin/bundles/",
+            data=json.dumps({
+                "name": "Full Stack Career Bundle",
+                "slug": "full-stack-career-bundle",
+                "short_description": "Master full-stack engineering in 3 courses.",
+                "full_description": "Comprehensive 3-course path.",
+                "badge_label": "Best Value",
+                "featured": True,
+                "course_ids": [self.c2.pk, self.c1.pk, self.c3.pk],
+                "bundle_price": "2999.00",
+                "seo_title": "Full Stack Career Bundle | LearnIsphere",
+                "seo_description": "Save 50% on 3 core courses.",
+                "status": "draft",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        b_id = create_res.json()["bundle"]["id"]
+        self.assertEqual([c["id"] for c in create_res.json()["bundle"]["courses"]], [self.c2.pk, self.c1.pk, self.c3.pk])
+        self.assertEqual(create_res.json()["bundle"]["original_total"], "5997.00")
+        self.assertEqual(create_res.json()["bundle"]["discount_percent"], 50)
+
+        # Draft not visible publicly
+        self.assertEqual(self.client.get("/api/bundles/").json()["results"], [])
+        self.assertEqual(self.client.get("/api/bundles/full-stack-career-bundle/").status_code, 404)
+
+        # Future scheduled bundle not visible publicly
+        future_dt = (timezone.now() + timedelta(days=2)).isoformat()
+        self.admin_client.patch(
+            f"/api/admin/bundles/{b_id}/",
+            data=json.dumps({"status": "scheduled", "scheduled_publish_at": future_dt}),
+            content_type="application/json",
+        )
+        self.assertEqual(self.client.get("/api/bundles/").json()["results"], [])
+        self.assertEqual(self.client.get("/api/bundles/full-stack-career-bundle/").status_code, 404)
+
+        # 4. Scheduled publication via management command
+        past_dt = (timezone.now() - timedelta(minutes=5)).isoformat()
+        sched_res = self.admin_client.patch(
+            f"/api/admin/bundles/{b_id}/",
+            data=json.dumps({"status": "scheduled", "scheduled_publish_at": past_dt}),
+            content_type="application/json",
+        )
+        self.assertEqual(sched_res.status_code, 200)
+        call_command("publish_scheduled_bundles")
+        self.assertEqual(CourseBundle.objects.get(pk=b_id).status, CourseBundle.Status.PUBLISHED)
+
+        # 5. Public listing & slug update with previous_slugs
+        pub_list = self.client.get("/api/bundles/")
+        self.assertEqual(pub_list.status_code, 200)
+        self.assertEqual(len(pub_list.json()["results"]), 1)
+        self.admin_client.patch(
+            f"/api/admin/bundles/{b_id}/",
+            data=json.dumps({"slug": "full-stack-pro-bundle"}),
+            content_type="application/json",
+        )
+        self.assertEqual(self.client.get("/api/bundles/full-stack-career-bundle/").status_code, 200)
+
+        # 6. Duplicate bundle creates draft with no orders
+        dup_res = self.admin_client.post(
+            f"/api/admin/bundles/{b_id}/duplicate/",
+            data=json.dumps({}),
+            content_type="application/json",
+        )
+        self.assertEqual(dup_res.status_code, 201)
+        dup_id = dup_res.json()["bundle"]["id"]
+        self.assertEqual(dup_res.json()["bundle"]["status"], "draft")
+        self.assertEqual(dup_res.json()["bundle"]["courses_count"], 3)
+
+        # Hard delete succeeds for unused duplicate (and courses remain intact)
+        self.assertEqual(self.admin_client.delete(f"/api/admin/bundles/{dup_id}/").status_code, 200)
+        self.assertEqual(Course.objects.filter(pk__in=[self.c1.pk, self.c2.pk, self.c3.pk]).count(), 3)
+
+        # 7. Student already owns c1 before purchasing bundle
+        Enrollment.objects.create(student=self.student, course=self.c1, active=True)
+        Coupon.objects.create(
+            code="BUNDLE10",
+            discount_type=Coupon.DiscountType.PERCENT,
+            discount_value=Decimal("10.00"),
+            currency="INR",
+            is_active=True,
+        )
+
+        # Quote with coupon
+        quote_res = self.student_client.post(
+            "/api/bundles/full-stack-pro-bundle/checkout-quote/",
+            data=json.dumps({"coupon_code": "BUNDLE10"}),
+            content_type="application/json",
+        )
+        self.assertEqual(quote_res.status_code, 200)
+        self.assertEqual(quote_res.json()["already_owned_count"], 1)
+        self.assertEqual(quote_res.json()["discount_amount"], "299.90")
+
+        # 8. Live Razorpay bundle checkout + signature verify + duplicate webhook idempotency
+        with override_settings(PAYMENT_TEST_MODE=False, RAZORPAY_KEY_ID="rzp_test_123", RAZORPAY_KEY_SECRET="secret_123", RAZORPAY_WEBHOOK_SECRET="whsec_123", COMMERCE_TAX_RATE="0"):
+            with (
+                patch("commerce.payments.configured", return_value=True),
+                patch("commerce.payments.create_order", return_value="order_rzp_bundle_1"),
+                patch("commerce.payments.verify_checkout_signature", return_value=True),
+                patch(
+                    "commerce.payments.fetch_payment",
+                    return_value={
+                        "id": "pay_rzp_bundle_1",
+                        "order_id": "order_rzp_bundle_1",
+                        "amount": 269910,
+                        "currency": "INR",
+                        "status": "captured",
+                    },
+                ),
+            ):
+                chk_res = self.student_client.post(
+                    "/api/bundles/full-stack-pro-bundle/checkout/",
+                    data=json.dumps({"coupon_code": "BUNDLE10", "terms_accepted": True}),
+                    content_type="application/json",
+                    HTTP_IDEMPOTENCY_KEY=str(uuid.uuid4()),
+                )
+                self.assertEqual(chk_res.status_code, 201)
+                order_id = chk_res.json()["order"]["id"]
+                self.assertEqual(chk_res.json()["gateway"]["amount"], 269910)
+
+                ver_res = self.student_client.post(
+                    "/api/payments/verify/",
+                    data=json.dumps({
+                        "order_id": order_id,
+                        "payment_id": "pay_rzp_bundle_1",
+                        "signature": "sig_valid",
+                    }),
+                    content_type="application/json",
+                )
+                self.assertEqual(ver_res.status_code, 200)
+
+            # Student now owns all 3 courses without duplicate enrollments
+            self.assertEqual(Enrollment.objects.filter(student=self.student, active=True).count(), 3)
+            self.assertEqual(BundlePurchase.objects.filter(bundle_id=b_id, student=self.student).count(), 1)
+
+            # Duplicate webhook does not fail or duplicate enrollments
+            wh_body = json.dumps({
+                "event": "payment.captured",
+                "payload": {
+                    "payment": {
+                        "entity": {
+                            "id": "pay_rzp_bundle_1",
+                            "order_id": "order_rzp_bundle_1",
+                            "amount": 269910,
+                            "currency": "INR",
+                            "status": "captured",
+                        }
+                    }
+                },
+            }).encode()
+            with patch("commerce.payments.verify_webhook_signature", return_value=True):
+                w1 = self.client.post("/api/payments/webhook/", data=wh_body, content_type="application/json", HTTP_X_RAZORPAY_EVENT_ID="evt_bundle_1", HTTP_X_RAZORPAY_SIGNATURE="sig")
+                w2 = self.client.post("/api/payments/webhook/", data=wh_body, content_type="application/json", HTTP_X_RAZORPAY_EVENT_ID="evt_bundle_1", HTTP_X_RAZORPAY_SIGNATURE="sig")
+                self.assertEqual(w1.status_code, 200)
+                self.assertEqual(w2.status_code, 200)
+
+        # 9. Student My Courses includes bundle metadata
+        my_res = self.student_client.get("/api/enrollments/my-courses/")
+        self.assertEqual(my_res.status_code, 200)
+        self.assertEqual(len(my_res.json()["bundles"]), 1)
+
+        # 10. Admin Analytics & Safe Delete blocked (409)
+        ana_res = self.admin_client.get(f"/api/admin/bundles/{b_id}/analytics/")
+        self.assertEqual(ana_res.status_code, 200)
+        self.assertEqual(ana_res.json()["successful_purchases"], 1)
+        self.assertEqual(ana_res.json()["net_revenue"], "2699.10")
+
+        csv_res = self.admin_client.get(f"/api/admin/bundles/{b_id}/analytics/?export=csv")
+        self.assertEqual(csv_res.status_code, 200)
+        self.assertIn("text/csv", csv_res["Content-Type"])
+
+        blocked_del = self.admin_client.delete(f"/api/admin/bundles/{b_id}/")
+        self.assertEqual(blocked_del.status_code, 409)
+
+        # 10b. Unpublish bundle -> disappears from public APIs while preserving existing enrollments
+        self.assertEqual(self.admin_client.post(f"/api/admin/bundles/{b_id}/unpublish/").status_code, 200)
+        self.assertEqual(self.client.get("/api/bundles/").json()["results"], [])
+        self.assertEqual(self.client.get("/api/bundles/full-stack-pro-bundle/").status_code, 404)
+        self.assertEqual(Enrollment.objects.filter(student=self.student, active=True).count(), 3)
+
+        # 11. Full Refund revokes bundle-granted enrollments (c2, c3) while preserving pre-owned c1
+        with patch("commerce.payments.create_refund", return_value={"id": "rfnd_bundle_1", "status": "processed"}):
+            ref_res = self.admin_client.post(
+                f"/api/admin/orders/{order_id}/refunds/",
+                data=json.dumps({"reason": "Student requested refund"}),
+                content_type="application/json",
+            )
+            self.assertEqual(ref_res.status_code, 201)
+        self.assertEqual(Order.objects.get(pk=order_id).status, Order.Status.REFUNDED)
+        self.assertTrue(Enrollment.objects.get(student=self.student, course=self.c1).active)
+        self.assertFalse(Enrollment.objects.get(student=self.student, course=self.c2).active)
+        self.assertFalse(Enrollment.objects.get(student=self.student, course=self.c3).active)
+
+
+
+
+
 
 
 
