@@ -171,6 +171,25 @@ def create_presigned_download_url(
     }
 
 
+def upload_private_bytes(
+    *,
+    s3_key: str,
+    data: bytes,
+    content_type: str = "application/pdf",
+) -> None:
+    client = _client()
+    try:
+        client.put_object(
+            Bucket=settings.AWS_S3_BUCKET_NAME,
+            Key=s3_key,
+            Body=data,
+            ContentType=content_type,
+        )
+    except (BotoCoreError, ClientError) as exc:
+        logger.exception("Could not upload private S3 object %s.", s3_key)
+        raise S3StorageError("Could not store the generated certificate in private storage.") from exc
+
+
 def delete_object(s3_key: str) -> None:
     if not s3_key:
         return

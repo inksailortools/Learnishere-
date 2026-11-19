@@ -2,6 +2,15 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import StudentLiveClasses from "./student-live-classes";
+import { AdminLiveClassesSection, LiveTimelineLive } from "./admin-live-classes";
+import {
+  AdminCertificatesPanel,
+  HeaderNotifications,
+  StudentAchievementsPage,
+  StudentCertificatesPage,
+  StudentProfilePage,
+  StudentSettingsPage,
+} from "./student-features";
 import CommerceMyCourses, {
   formatStudyTime,
   getCourseLastAccessed,
@@ -406,10 +415,7 @@ function Header({
         </div>
       </div>
       <div className="flex items-center gap-2 sm:gap-3">
-        <button className="relative grid size-10 place-items-center rounded-xl border bg-white text-slate-500 hover:bg-slate-50">
-          <Bell size={18} />
-          <span className="absolute right-2 top-2 size-1.5 rounded-full bg-indigo-600 ring-2 ring-white" />
-        </button>
+        <HeaderNotifications role={role} />
         <button className="flex items-center gap-2 rounded-xl border bg-white p-1.5 pr-2.5" title={userName}>
           <span className="grid size-7 place-items-center rounded-lg bg-indigo-100 text-[10px] font-bold text-indigo-700">
             {userInitials || (role === "admin" ? "NR" : "ST")}
@@ -440,8 +446,114 @@ function Card({ children, className = "" }: { children: React.ReactNode; classNa
   return <div className={`glass-card rounded-[22px] border ${className}`}>{children}</div>;
 }
 
-function AdminOverview({ openStudent }: { openStudent: (name: string) => void }) {
+type AdminOverviewPayload = {
+  kpis: {
+    total_revenue: number;
+    revenue_change: string;
+    revenue_spark: number[];
+    active_students: number;
+    active_students_change: string;
+    active_students_spark: number[];
+    course_enrolments: number;
+    enrolments_change: string;
+    enrolments_spark: number[];
+    avg_completion: number;
+  };
+  revenue_series: { day: string; current: number; previous: number }[];
+  engagement_pulse: {
+    engaged_pct: number;
+    active_today: number;
+    avg_minutes: number;
+    lessons_today: number;
+  };
+  top_students: {
+    id: number;
+    name: string;
+    initials: string;
+    courses: number;
+    streak: number;
+    progress: number;
+    active: string;
+  }[];
+};
+
+function AdminOverview({
+  openStudent,
+  onViewAllStudents,
+}: {
+  openStudent: (studentId: number | string) => void;
+  onViewAllStudents?: () => void;
+}) {
   const [range, setRange] = useState("30 Days");
+  const [data, setData] = useState<AdminOverviewPayload | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const map: Record<string, string> = {
+      Today: "today",
+      "7 Days": "7d",
+      "30 Days": "30d",
+      "90 Days": "90d",
+    };
+    setLoading(true);
+    fetch(`/api/admin/overview/?range=${map[range] || "30d"}`, { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload: AdminOverviewPayload | null) => {
+        if (payload) setData(payload);
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [range]);
+
+  const ovKpis = [
+    {
+      label: "Total Revenue",
+      value: `₹${(data?.kpis.total_revenue ?? 0).toLocaleString()}`,
+      change: data?.kpis.revenue_change ?? "0.0%",
+      icon: CircleDollarSign,
+      color: "indigo",
+      data: data?.kpis.revenue_spark?.length ? data.kpis.revenue_spark : [0, 0, 0, 0, 0, 0, 0],
+    },
+    {
+      label: "Active Students",
+      value: (data?.kpis.active_students ?? 0).toLocaleString(),
+      change: data?.kpis.active_students_change ?? "0.0%",
+      icon: Users,
+      color: "emerald",
+      data: data?.kpis.active_students_spark?.length ? data.kpis.active_students_spark : [0, 0, 0, 0, 0, 0, 0],
+    },
+    {
+      label: "Course Enrolments",
+      value: (data?.kpis.course_enrolments ?? 0).toLocaleString(),
+      change: data?.kpis.enrolments_change ?? "0.0%",
+      icon: BookOpen,
+      color: "amber",
+      data: data?.kpis.enrolments_spark?.length ? data.kpis.enrolments_spark : [0, 0, 0, 0, 0, 0, 0],
+    },
+    {
+      label: "Avg. Completion Rate",
+      value: `${data?.kpis.avg_completion ?? 0}%`,
+      change: "+0.0%",
+      icon: Award,
+      color: "cyan",
+      data: [0, 0, 0, 0, 0, 0, data?.kpis.avg_completion ?? 0],
+    },
+  ];
+
+  const downloadRevenueCsv = () => {
+    const rows = data?.revenue_series || [];
+    const csv = ["Day,Current,Previous", ...rows.map((r) => `${r.day},${r.current},${r.previous}`)].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `learnisphere-overview-${range.toLowerCase().replace(/\s+/g, "-")}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const engagedPct = data?.engagement_pulse.engaged_pct ?? 0;
+
   return (
     <div className="page-enter space-y-6">
       <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
@@ -462,7 +574,7 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
         </div>
       </div>
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        {kpis.map(({ label, value, change, icon: Icon, color, data }) => (
+        {ovKpis.map(({ label, value, change, icon: Icon, color, data: spark }) => (
           <Card
             key={label}
             className="p-5 transition hover:-translate-y-0.5 hover:shadow-lg hover:shadow-slate-200/40"
@@ -482,7 +594,7 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
               <div>
                 <p className="text-[11px] font-semibold text-slate-400">{label}</p>
                 <p className="mt-1 text-2xl font-extrabold tracking-tight text-slate-950">
-                  {value}
+                  {loading && !data ? "—" : value}
                 </p>
                 <p className="mt-1.5 flex items-center gap-1 text-[10px] font-bold text-emerald-600">
                   <TrendingUp size={12} />
@@ -491,7 +603,7 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
               </div>
               <div className="h-12 w-20">
                 <ResponsiveContainer>
-                  <LineChart data={data.map((v, i) => ({ i, v }))}>
+                  <LineChart data={spark.map((v, i) => ({ i, v }))}>
                     <Line
                       type="monotone"
                       dataKey="v"
@@ -515,7 +627,12 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
                 Income performance over the last {range.toLowerCase()}
               </p>
             </div>
-            <button className="rounded-lg border px-2.5 py-2 text-xs font-bold text-slate-500">
+            <button
+              type="button"
+              onClick={downloadRevenueCsv}
+              title="Download CSV"
+              className="rounded-lg border px-2.5 py-2 text-xs font-bold text-slate-500"
+            >
               <Download size={15} />
             </button>
           </div>
@@ -524,15 +641,17 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
               <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                 Gross revenue
               </p>
-              <p className="mt-1 text-2xl font-extrabold text-slate-950">₹8,42,580</p>
+              <p className="mt-1 text-2xl font-extrabold text-slate-950">
+                ₹{(data?.kpis.total_revenue ?? 0).toLocaleString()}
+              </p>
             </div>
             <span className="rounded-full bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-600">
-              +18.4%
+              {data?.kpis.revenue_change ?? "0.0%"}
             </span>
           </div>
           <div className="h-[250px]">
             <ResponsiveContainer>
-              <AreaChart data={revenueData} margin={{ left: -12, right: 4 }}>
+              <AreaChart data={data?.revenue_series || []} margin={{ left: -12, right: 4 }}>
                 <defs>
                   <linearGradient id="revenue" x1="0" y1="0" x2="0" y2="1">
                     <stop offset="0%" stopColor="#2bffff" stopOpacity=".22" />
@@ -550,7 +669,7 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
                   axisLine={false}
                   tickLine={false}
                   tick={{ fontSize: 10, fill: "rgba(255,255,255,.45)" }}
-                  tickFormatter={(v) => `${v / 1000}k`}
+                  tickFormatter={(v) => (v >= 1000 ? `${v / 1000}k` : `${v}`)}
                 />
                 <Tooltip
                   contentStyle={{ borderRadius: 12, border: "1px solid #e5e7eb", fontSize: 12 }}
@@ -589,7 +708,7 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
               <ResponsiveContainer>
                 <PieChart>
                   <Pie
-                    data={[{ v: 78 }, { v: 22 }]}
+                    data={[{ v: engagedPct }, { v: Math.max(0, 100 - engagedPct) }]}
                     dataKey="v"
                     innerRadius={55}
                     outerRadius={70}
@@ -604,7 +723,7 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
               </ResponsiveContainer>
               <div className="absolute inset-0 grid place-items-center text-center">
                 <div>
-                  <p className="text-3xl font-extrabold text-slate-950">78%</p>
+                  <p className="text-3xl font-extrabold text-slate-950">{engagedPct}%</p>
                   <p className="text-[10px] font-bold text-slate-400">ENGAGED</p>
                 </div>
               </div>
@@ -612,29 +731,181 @@ function AdminOverview({ openStudent }: { openStudent: (name: string) => void })
           </div>
           <div className="grid grid-cols-3 divide-x border-t pt-5 text-center">
             <div>
-              <p className="text-lg font-extrabold">8.4k</p>
+              <p className="text-lg font-extrabold">{data?.engagement_pulse.active_today ?? 0}</p>
               <p className="text-[10px] text-slate-400">Active</p>
             </div>
             <div>
-              <p className="text-lg font-extrabold">42m</p>
+              <p className="text-lg font-extrabold">{data?.engagement_pulse.avg_minutes ?? 0}m</p>
               <p className="text-[10px] text-slate-400">Avg. time</p>
             </div>
             <div>
-              <p className="text-lg font-extrabold">3.2k</p>
+              <p className="text-lg font-extrabold">{data?.engagement_pulse.lessons_today ?? 0}</p>
               <p className="text-[10px] text-slate-400">Lessons</p>
             </div>
           </div>
         </Card>
       </div>
       <div className="grid gap-5 xl:grid-cols-[1.4fr_1fr]">
-        <StudentTable openStudent={openStudent} />
-        <LiveTimeline admin />
+        <StudentTable
+          studentsList={data?.top_students || []}
+          openStudent={openStudent}
+          onViewAll={onViewAllStudents}
+        />
+        <LiveTimelineLive admin />
       </div>
     </div>
   );
 }
 
-function StudentTable({ openStudent }: { openStudent: (name: string) => void }) {
+function AdminAnalyticsPage() {
+  const [range, setRange] = useState("30 Days");
+  const [data, setData] = useState<{
+    summary: {
+      gross_revenue: number;
+      paid_orders: number;
+      active_enrollments: number;
+      avg_completion: number;
+      live_attendance_rate: number;
+    };
+    daily_series: { label: string; revenue: number; enrolments: number }[];
+    top_courses: { id: number; title: string; category: string; enrollments: number; revenue: number; avg_progress: number }[];
+    live_summary: { total: number; live: number; completed: number; scheduled: number };
+  } | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const map: Record<string, string> = { "7 Days": "7d", "30 Days": "30d", "90 Days": "90d" };
+    setLoading(true);
+    fetch(`/api/admin/analytics/?range=${map[range] || "30d"}`, { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload) => {
+        if (payload) setData(payload);
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [range]);
+
+  return (
+    <div className="page-enter space-y-6">
+      <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
+        <div>
+          <p className="text-sm text-slate-500">Revenue, enrolments, completion, and live class performance.</p>
+          <h2 className="mt-1 text-2xl font-extrabold text-slate-950">Platform analytics</h2>
+        </div>
+        <div className="flex gap-2">
+          {["7 Days", "30 Days", "90 Days"].map((x) => (
+            <button
+              key={x}
+              onClick={() => setRange(x)}
+              className={`rounded-xl border px-3.5 py-2 text-xs font-bold transition ${range === x ? "border-slate-900 bg-slate-900 text-white" : "bg-white text-slate-500"}`}
+            >
+              {x}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
+        {[
+          ["Gross revenue", `₹${(data?.summary.gross_revenue ?? 0).toLocaleString()}`],
+          ["Paid orders", String(data?.summary.paid_orders ?? 0)],
+          ["Active enrolments", String(data?.summary.active_enrollments ?? 0)],
+          ["Avg completion", `${data?.summary.avg_completion ?? 0}%`],
+          ["Live attendance", `${data?.summary.live_attendance_rate ?? 0}%`],
+        ].map(([label, val]) => (
+          <Card key={label} className="p-5">
+            <p className="text-[11px] font-semibold text-slate-400">{label}</p>
+            <p className="mt-2 text-2xl font-extrabold text-slate-950">{loading && !data ? "—" : val}</p>
+          </Card>
+        ))}
+      </div>
+
+      <div className="grid gap-5 xl:grid-cols-[1.5fr_1fr]">
+        <Card className="p-5 sm:p-6">
+          <p className="text-base font-extrabold text-slate-900">Revenue & enrolments trend</p>
+          <p className="mt-1 mb-4 text-xs text-slate-400">Last {range.toLowerCase()}</p>
+          <div className="h-[260px]">
+            <ResponsiveContainer>
+              <AreaChart data={data?.daily_series || []} margin={{ left: -12, right: 4 }}>
+                <CartesianGrid vertical={false} stroke="rgba(255,255,255,.07)" />
+                <XAxis dataKey="label" axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: "rgba(255,255,255,.45)" }} />
+                <YAxis axisLine={false} tickLine={false} tick={{ fontSize: 10, fill: "rgba(255,255,255,.45)" }} />
+                <Tooltip contentStyle={{ borderRadius: 12, fontSize: 12 }} />
+                <Area type="monotone" dataKey="revenue" stroke="#2bffff" strokeWidth={2.5} fill="rgba(43,255,255,.15)" />
+                <Line type="monotone" dataKey="enrolments" stroke="#c8b0f3" strokeWidth={2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </Card>
+        <Card className="p-5 sm:p-6">
+          <p className="text-base font-extrabold text-slate-900">Live classroom summary</p>
+          <p className="mt-1 text-xs text-slate-400">Session lifecycle breakdown</p>
+          <div className="mt-5 grid grid-cols-2 gap-3">
+            {[
+              ["Total sessions", data?.live_summary.total ?? 0],
+              ["Live now", data?.live_summary.live ?? 0],
+              ["Scheduled", data?.live_summary.scheduled ?? 0],
+              ["Completed", data?.live_summary.completed ?? 0],
+            ].map(([label, val]) => (
+              <div key={String(label)} className="rounded-xl border border-white/10 p-4">
+                <p className="text-[10px] uppercase text-slate-400">{label}</p>
+                <p className="mt-1.5 text-xl font-extrabold text-slate-950">{val}</p>
+              </div>
+            ))}
+          </div>
+        </Card>
+      </div>
+
+      <Card className="overflow-hidden">
+        <div className="p-5 sm:px-6">
+          <h3 className="text-base font-extrabold">Top performing courses</h3>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[600px] text-left">
+            <thead>
+              <tr className="border-y bg-slate-50/70 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                <th className="px-6 py-3">Course</th>
+                <th>Category</th>
+                <th>Enrolments</th>
+                <th>Revenue</th>
+                <th>Avg Progress</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(data?.top_courses || []).length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-6 py-8 text-center text-xs text-slate-400">
+                    No course analytics data yet.
+                  </td>
+                </tr>
+              ) : (
+                (data?.top_courses || []).map((c) => (
+                  <tr key={c.id} className="border-b last:border-0">
+                    <td className="px-6 py-3.5 text-xs font-bold">{c.title}</td>
+                    <td className="text-xs text-slate-400">{c.category}</td>
+                    <td className="text-xs font-semibold">{c.enrollments}</td>
+                    <td className="text-xs font-bold">₹{c.revenue.toLocaleString()}</td>
+                    <td className="text-xs font-semibold">{c.avg_progress}%</td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function StudentTable({
+  studentsList,
+  openStudent,
+  onViewAll,
+}: {
+  studentsList: AdminOverviewPayload["top_students"];
+  openStudent: (studentId: number | string) => void;
+  onViewAll?: () => void;
+}) {
   return (
     <Card className="overflow-hidden">
       <div className="flex items-center justify-between p-5 sm:px-6">
@@ -642,7 +913,9 @@ function StudentTable({ openStudent }: { openStudent: (name: string) => void }) 
           <h3 className="text-base font-extrabold">Student performance</h3>
           <p className="mt-1 text-xs text-slate-400">Learning momentum across top learners</p>
         </div>
-        <button className="text-xs font-bold text-indigo-600">View all</button>
+        <button type="button" onClick={onViewAll} className="text-xs font-bold text-indigo-600">
+          View all
+        </button>
       </div>
       <div className="overflow-x-auto">
         <table className="w-full min-w-[620px] text-left">
@@ -656,43 +929,49 @@ function StudentTable({ openStudent }: { openStudent: (name: string) => void }) 
             </tr>
           </thead>
           <tbody>
-            {students.slice(0, 4).map((s) => (
-              <tr
-                key={s.name}
-                onClick={() => openStudent(s.name)}
-                className="cursor-pointer border-b last:border-0 hover:bg-slate-50"
-              >
-                <td className="px-6 py-3">
-                  <div className="flex items-center gap-3">
-                    <span
-                      className={`grid size-8 place-items-center rounded-lg text-[10px] font-bold ${s.color}`}
-                    >
-                      {s.initials}
-                    </span>
-                    <span className="text-xs font-bold text-slate-800">{s.name}</span>
-                  </div>
+            {studentsList.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="px-6 py-8 text-center text-xs text-slate-400">
+                  No student records yet.
                 </td>
-                <td className="text-xs text-slate-500">{s.courses}</td>
-                <td>
-                  <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600">
-                    <Flame size={13} />
-                    {s.streak} days
-                  </span>
-                </td>
-                <td>
-                  <div className="flex items-center gap-2">
-                    <div className="h-1.5 w-20 rounded-full bg-slate-100">
-                      <div
-                        className="h-full rounded-full bg-indigo-500"
-                        style={{ width: `${s.progress}%` }}
-                      />
-                    </div>
-                    <span className="text-[10px] font-bold">{s.progress}%</span>
-                  </div>
-                </td>
-                <td className="text-xs text-slate-500">{s.active}</td>
               </tr>
-            ))}
+            ) : (
+              studentsList.map((s) => (
+                <tr
+                  key={s.id}
+                  onClick={() => openStudent(s.id)}
+                  className="cursor-pointer border-b last:border-0 hover:bg-slate-50"
+                >
+                  <td className="px-6 py-3">
+                    <div className="flex items-center gap-3">
+                      <span className="grid size-8 place-items-center rounded-lg bg-[#2bffff]/15 text-[10px] font-bold text-[#2bffff]">
+                        {s.initials}
+                      </span>
+                      <span className="text-xs font-bold text-slate-800">{s.name}</span>
+                    </div>
+                  </td>
+                  <td className="text-xs text-slate-500">{s.courses}</td>
+                  <td>
+                    <span className="inline-flex items-center gap-1 text-xs font-bold text-amber-600">
+                      <Flame size={13} />
+                      {s.streak} days
+                    </span>
+                  </td>
+                  <td>
+                    <div className="flex items-center gap-2">
+                      <div className="h-1.5 w-20 rounded-full bg-slate-100">
+                        <div
+                          className="h-full rounded-full bg-indigo-500"
+                          style={{ width: `${s.progress}%` }}
+                        />
+                      </div>
+                      <span className="text-[10px] font-bold">{s.progress}%</span>
+                    </div>
+                  </td>
+                  <td className="text-xs text-slate-500">{s.active}</td>
+                </tr>
+              ))
+            )}
           </tbody>
         </table>
       </div>
@@ -748,9 +1027,129 @@ function LiveTimeline({ admin = false }: { admin?: boolean }) {
   );
 }
 
-function StudentsPage({ openStudent }: { openStudent: (name: string) => void }) {
+type AdminStudentRow = {
+  id: number;
+  full_name: string;
+  email: string;
+  initials: string;
+  is_active: boolean;
+  date_joined: string;
+  courses_count: number;
+  total_spent: number;
+  streak_days: number;
+  avg_progress: number;
+  last_active: string;
+};
+
+async function adminCsrfToken(): Promise<string> {
+  if (typeof document !== "undefined") {
+    const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    if (match) return decodeURIComponent(match[1]);
+  }
+  const res = await fetch("/api/auth/csrf/", { credentials: "same-origin" });
+  const data = (await res.json().catch(() => ({}))) as { csrfToken?: string };
+  return data.csrfToken || "";
+}
+
+function StudentsPage({ openStudent }: { openStudent: (studentId: number | string) => void }) {
   const [search, setSearch] = useState("");
-  const filtered = students.filter((s) => s.name.toLowerCase().includes(search.toLowerCase()));
+  const [statusFilter, setStatusFilter] = useState<"" | "active" | "inactive">("");
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [rows, setRows] = useState<AdminStudentRow[]>([]);
+  const [kpis, setKpis] = useState({
+    active_today: 0,
+    at_risk_streaks: 0,
+    lessons_today: 0,
+    missed_live_classes: 0,
+  });
+  const [loading, setLoading] = useState(true);
+  const [addOpen, setAddOpen] = useState(false);
+  const [newName, setNewName] = useState("");
+  const [newEmail, setNewEmail] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [addError, setAddError] = useState("");
+  const [savingAdd, setSavingAdd] = useState(false);
+
+  const loadStudents = useCallback(() => {
+    setLoading(true);
+    const params = new URLSearchParams();
+    if (search.trim()) params.set("q", search.trim());
+    if (statusFilter) params.set("status", statusFilter);
+    fetch(`/api/admin/students/?${params.toString()}`, { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload: { kpis?: typeof kpis; results?: AdminStudentRow[] } | null) => {
+        if (!payload) return;
+        if (payload.kpis) setKpis(payload.kpis);
+        if (payload.results) setRows(payload.results);
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [search, statusFilter]);
+
+  useEffect(() => {
+    const id = window.setTimeout(loadStudents, 200);
+    return () => window.clearTimeout(id);
+  }, [loadStudents]);
+
+  const toggleStudentActive = async (stu: AdminStudentRow) => {
+    const token = await adminCsrfToken();
+    const res = await fetch(`/api/admin/students/${stu.id}/`, {
+      method: "PATCH",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-CSRFToken": token },
+      body: JSON.stringify({ is_active: !stu.is_active }),
+    });
+    if (res.ok) loadStudents();
+  };
+
+  const handleAddStudent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAddError("");
+    setSavingAdd(true);
+    try {
+      const token = await adminCsrfToken();
+      const res = await fetch("/api/admin/students/", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", "X-CSRFToken": token },
+        body: JSON.stringify({
+          full_name: newName.trim(),
+          email: newEmail.trim(),
+          password: newPassword.trim(),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as { detail?: string };
+      if (!res.ok) {
+        setAddError(data.detail || "Could not create student.");
+        return;
+      }
+      setAddOpen(false);
+      setNewName("");
+      setNewEmail("");
+      setNewPassword("");
+      loadStudents();
+    } finally {
+      setSavingAdd(false);
+    }
+  };
+
+  const exportCsv = () => {
+    const csv = [
+      "Name,Email,Courses,Spent,StreakDays,ProgressPct,Status,LastActive",
+      ...rows.map(
+        (s) =>
+          `"${s.full_name.replace(/"/g, '""')}","${s.email}",${s.courses_count},${s.total_spent},${s.streak_days},${s.avg_progress},${s.is_active ? "Active" : "Inactive"},"${s.last_active}"`
+      ),
+    ].join("\n");
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "learnisphere-students.csv";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   return (
     <div className="page-enter space-y-5">
       <PageLead
@@ -758,13 +1157,14 @@ function StudentsPage({ openStudent }: { openStudent: (name: string) => void }) 
         desc="Manage learners, monitor activity, and identify engagement risks."
         action="Add student"
         icon={Plus}
+        onAction={() => setAddOpen(true)}
       />
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         {[
-          ["Active today", "8,492", "+8.2%", Activity],
-          ["At-risk streaks", "184", "-12.4%", Flame],
-          ["Lessons today", "3,248", "+18.1%", CheckCircle2],
-          ["Missed live class", "92", "+3.8%", Video],
+          ["Active today", String(kpis.active_today), "Live daily activity", Activity],
+          ["At-risk streaks", String(kpis.at_risk_streaks), "Active yesterday, not today", Flame],
+          ["Lessons today", String(kpis.lessons_today), "Completed today", CheckCircle2],
+          ["Missed live class", String(kpis.missed_live_classes), "Recorded absences", Video],
         ].map(([l, v, c, I]) => (
           <Card key={l as string} className="p-5">
             <div className="flex items-center justify-between">
@@ -777,7 +1177,7 @@ function StudentsPage({ openStudent }: { openStudent: (name: string) => void }) 
               </span>
             </div>
             <p className="mt-3 text-[10px] font-bold text-emerald-600">
-              {c as string} <span className="font-normal text-slate-400">this week</span>
+              {c as string}
             </p>
           </Card>
         ))}
@@ -793,12 +1193,39 @@ function StudentsPage({ openStudent }: { openStudent: (name: string) => void }) 
               className="w-full rounded-xl border bg-slate-50 py-2.5 pl-9 pr-4 text-xs outline-none focus:border-indigo-400 sm:w-72"
             />
           </div>
-          <div className="flex gap-2">
-            <button className="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold text-slate-500">
+          <div className="relative flex gap-2">
+            <button
+              type="button"
+              onClick={() => setFilterOpen((v) => !v)}
+              className="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold text-slate-500"
+            >
               <Filter size={14} />
-              Filters
+              {statusFilter ? `Status: ${statusFilter}` : "Filters"}
             </button>
-            <button className="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold text-slate-500">
+            {filterOpen && (
+              <div className="absolute right-24 top-11 z-20 w-36 rounded-xl border border-white/10 bg-[#061315] p-1.5 shadow-xl">
+                {(["", "active", "inactive"] as const).map((st) => (
+                  <button
+                    key={st || "all"}
+                    type="button"
+                    onClick={() => {
+                      setStatusFilter(st);
+                      setFilterOpen(false);
+                    }}
+                    className={`block w-full rounded-lg px-3 py-1.5 text-left text-xs font-semibold ${
+                      statusFilter === st ? "bg-[#2bffff]/15 text-[#2bffff]" : "text-white/75 hover:bg-white/5"
+                    }`}
+                  >
+                    {st === "" ? "All students" : st === "active" ? "Active" : "Inactive"}
+                  </button>
+                ))}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={exportCsv}
+              className="flex items-center gap-2 rounded-xl border px-3 py-2 text-xs font-bold text-slate-500"
+            >
               <Download size={14} />
               Export
             </button>
@@ -818,44 +1245,126 @@ function StudentsPage({ openStudent }: { openStudent: (name: string) => void }) 
               </tr>
             </thead>
             <tbody>
-              {filtered.map((s) => (
-                <tr key={s.name} className="border-t hover:bg-slate-50">
-                  <td className="px-6 py-4">
-                    <button
-                      onClick={() => openStudent(s.name)}
-                      className="flex items-center gap-3 text-left"
-                    >
-                      <span
-                        className={`grid size-9 place-items-center rounded-xl text-[10px] font-bold ${s.color}`}
-                      >
-                        {s.initials}
-                      </span>
-                      <span>
-                        <b className="block text-xs">{s.name}</b>
-                        <span className="text-[10px] text-slate-400">
-                          {s.name.toLowerCase().replace(" ", ".")}@email.com
-                        </span>
-                      </span>
-                    </button>
-                  </td>
-                  <td className="text-xs">{s.courses}</td>
-                  <td className="text-xs font-bold">{s.spend}</td>
-                  <td className="text-xs text-amber-600">{s.streak} days</td>
-                  <td className="text-xs">{s.progress}%</td>
-                  <td>
-                    <span className="rounded-full bg-emerald-50 px-2 py-1 text-[10px] font-bold text-emerald-600">
-                      Active
-                    </span>
-                  </td>
-                  <td>
-                    <MoreHorizontal size={16} className="text-slate-400" />
+              {loading && rows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-6 py-10 text-center text-xs text-slate-400">
+                    Loading students...
                   </td>
                 </tr>
-              ))}
+              ) : rows.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="px-6 py-10 text-center text-xs text-slate-400">
+                    No students match the current filter.
+                  </td>
+                </tr>
+              ) : (
+                rows.map((s) => (
+                  <tr key={s.id} className="border-t hover:bg-slate-50">
+                    <td className="px-6 py-4">
+                      <button
+                        onClick={() => openStudent(s.id)}
+                        className="flex items-center gap-3 text-left"
+                      >
+                        <span className="grid size-9 place-items-center rounded-xl bg-[#2bffff]/15 text-[10px] font-bold text-[#2bffff]">
+                          {s.initials}
+                        </span>
+                        <span>
+                          <b className="block text-xs">{s.full_name}</b>
+                          <span className="text-[10px] text-slate-400">{s.email}</span>
+                        </span>
+                      </button>
+                    </td>
+                    <td className="text-xs">{s.courses_count}</td>
+                    <td className="text-xs font-bold">₹{s.total_spent.toLocaleString()}</td>
+                    <td className="text-xs text-amber-600">{s.streak_days} days</td>
+                    <td className="text-xs">{s.avg_progress}%</td>
+                    <td>
+                      <span
+                        className={`rounded-full px-2 py-1 text-[10px] font-bold ${
+                          s.is_active
+                            ? "bg-emerald-50 text-emerald-600"
+                            : "bg-rose-50 text-rose-600"
+                        }`}
+                      >
+                        {s.is_active ? "Active" : "Inactive"}
+                      </span>
+                    </td>
+                    <td>
+                      <button
+                        type="button"
+                        onClick={() => void toggleStudentActive(s)}
+                        title={s.is_active ? "Deactivate student" : "Activate student"}
+                        className="rounded-lg p-1.5 text-slate-400 hover:text-white"
+                      >
+                        <MoreHorizontal size={16} />
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
             </tbody>
           </table>
         </div>
       </Card>
+
+      {addOpen && (
+        <div
+          className="fixed inset-0 z-[70] grid place-items-center bg-black/60 p-4 backdrop-blur-sm"
+          onClick={() => setAddOpen(false)}
+        >
+          <form
+            onSubmit={handleAddStudent}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md space-y-4 rounded-2xl border border-[#2bffff]/20 bg-[#061315] p-6 text-white shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <h3 className="text-base font-extrabold">Add student</h3>
+              <button type="button" onClick={() => setAddOpen(false)} className="text-white/50 hover:text-white">
+                <X size={16} />
+              </button>
+            </div>
+            {addError && <p className="rounded-lg bg-rose-500/15 px-3 py-2 text-xs text-rose-300">{addError}</p>}
+            <input
+              required
+              value={newName}
+              onChange={(e) => setNewName(e.target.value)}
+              placeholder="Full name"
+              className="w-full rounded-xl border border-white/15 bg-black/30 px-3.5 py-2.5 text-xs outline-none"
+            />
+            <input
+              required
+              type="email"
+              value={newEmail}
+              onChange={(e) => setNewEmail(e.target.value)}
+              placeholder="Email address"
+              className="w-full rounded-xl border border-white/15 bg-black/30 px-3.5 py-2.5 text-xs outline-none"
+            />
+            <input
+              type="password"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              placeholder="Temporary password (optional)"
+              className="w-full rounded-xl border border-white/15 bg-black/30 px-3.5 py-2.5 text-xs outline-none"
+            />
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setAddOpen(false)}
+                className="rounded-xl border border-white/15 px-4 py-2 text-xs font-bold text-white/75"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={savingAdd}
+                className="rounded-xl bg-[#2bffff] px-4 py-2 text-xs font-bold text-black disabled:opacity-50"
+              >
+                {savingAdd ? "Creating..." : "Create student"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }
@@ -2897,11 +3406,13 @@ function PageLead({
   desc,
   action,
   icon: Icon,
+  onAction,
 }: {
   title: string;
   desc: string;
   action: string;
   icon: IconType;
+  onAction?: () => void;
 }) {
   return (
     <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -2909,7 +3420,11 @@ function PageLead({
         <h2 className="text-2xl font-extrabold">{title}</h2>
         <p className="mt-1 text-sm text-slate-500">{desc}</p>
       </div>
-      <button className="flex w-fit items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white shadow-lg shadow-indigo-200 hover:bg-indigo-700">
+      <button
+        type="button"
+        onClick={onAction}
+        className="flex w-fit items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs font-bold text-white shadow-lg shadow-indigo-200 hover:bg-indigo-700"
+      >
         <Icon size={15} />
         {action}
       </button>
@@ -3489,7 +4004,7 @@ function LiveClassesPage() {
         </div>
       </Card>
       <div className="grid gap-5 lg:grid-cols-[1.3fr_1fr]">
-        <LiveTimeline admin />
+        <LiveTimelineLive admin />
         <Card className="p-5">
           <h3 className="font-bold">Attendance overview</h3>
           <div className="mt-5 grid grid-cols-2 gap-3">
@@ -4218,7 +4733,7 @@ function GenericAdmin({ page }: { page: string }) {
           ))}
         </div>
         <div className="grid gap-5 lg:grid-cols-[1.4fr_1fr]">
-          <LiveTimeline admin />
+          <LiveTimelineLive admin />
           <Card className="p-6">
             <h3 className="font-extrabold">Attendance this week</h3>
             <div className="mt-5 h-56">
@@ -5123,7 +5638,7 @@ function StudentDashboard({
       </div>
       <div className="grid gap-5 xl:grid-cols-[1.4fr_1fr]">
         <Heatmap analytics={analytics} />
-        <LiveTimeline />
+        <LiveTimelineLive />
       </div>
       <div className="grid gap-5 xl:grid-cols-[1.4fr_1fr]">
         <Card className="p-6">
@@ -5411,8 +5926,35 @@ function Achievements() {
   );
 }
 
-function StudentModal({ name, close }: { name: string; close: () => void }) {
-  const s = students.find((x) => x.name === name) || students[0];
+function StudentModal({ studentId, close }: { studentId: number | string; close: () => void }) {
+  const [tab, setTab] = useState<"Learning" | "Purchases" | "Activity">("Learning");
+  const [detail, setDetail] = useState<{
+    id: number;
+    full_name: string;
+    email: string;
+    initials: string;
+    is_active: boolean;
+    member_since: string;
+    progress: number;
+    streak: number;
+    total_spent: number;
+    courses: { id: number; title: string; progress: number }[];
+    orders: { id: string; status: string; total_amount: number; currency: string; created_at: string }[];
+    activities: { date: string; minutes: number; lessons_completed: number }[];
+  } | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    setLoading(true);
+    fetch(`/api/admin/students/${studentId}/`, { credentials: "same-origin" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((payload: { student?: typeof detail } | null) => {
+        if (payload?.student) setDetail(payload.student);
+      })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+  }, [studentId]);
+
   return (
     <div
       className="fixed inset-0 z-[70] flex items-end justify-end bg-black/60 backdrop-blur-sm"
@@ -5423,22 +5965,22 @@ function StudentModal({ name, close }: { name: string; close: () => void }) {
         className="h-[92vh] w-full overflow-y-auto border-l border-[#2bffff]/15 bg-[rgba(3,14,15,.96)] p-6 shadow-2xl backdrop-blur-2xl sm:max-w-lg sm:rounded-l-3xl"
       >
         <div className="flex justify-between">
-          <span
-            className={`grid size-14 place-items-center rounded-2xl text-sm font-bold ${s.color}`}
-          >
-            {s.initials}
+          <span className="grid size-14 place-items-center rounded-2xl bg-[#2bffff]/15 text-sm font-bold text-[#2bffff]">
+            {detail?.initials || "ST"}
           </span>
           <button onClick={close} className="grid size-9 place-items-center rounded-xl border">
             <X size={18} />
           </button>
         </div>
-        <h2 className="mt-5 text-2xl font-extrabold">{s.name}</h2>
-        <p className="text-sm text-slate-400">STU-2025-0842 · Student since Jan 2024</p>
+        <h2 className="mt-5 text-2xl font-extrabold">{loading ? "Loading..." : detail?.full_name || "Student"}</h2>
+        <p className="text-sm text-slate-400">
+          {detail ? `${detail.email} · Student since ${detail.member_since}` : ""}
+        </p>
         <div className="mt-6 grid grid-cols-3 gap-3">
           {[
-            ["Progress", `${s.progress}%`],
-            ["Streak", `${s.streak} days`],
-            ["Spent", s.spend],
+            ["Progress", `${detail?.progress ?? 0}%`],
+            ["Streak", `${detail?.streak ?? 0} days`],
+            ["Spent", `₹${(detail?.total_spent ?? 0).toLocaleString()}`],
           ].map(([a, b]) => (
             <div key={a} className="rounded-xl bg-slate-50 p-3">
               <p className="text-[9px] uppercase text-slate-400">{a}</p>
@@ -5448,57 +5990,91 @@ function StudentModal({ name, close }: { name: string; close: () => void }) {
         </div>
         <div className="mt-7 border-b">
           <div className="flex gap-6">
-            <button className="border-b-2 border-indigo-600 pb-3 text-xs font-bold text-indigo-600">
-              Learning
-            </button>
-            <button className="pb-3 text-xs font-bold text-slate-400">Purchases</button>
-            <button className="pb-3 text-xs font-bold text-slate-400">Activity</button>
+            {(["Learning", "Purchases", "Activity"] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setTab(t)}
+                className={`pb-3 text-xs font-bold ${
+                  tab === t ? "border-b-2 border-indigo-600 text-indigo-600" : "text-slate-400"
+                }`}
+              >
+                {t}
+              </button>
+            ))}
           </div>
         </div>
-        <h3 className="mt-6 font-extrabold">Course progress</h3>
-        <div className="mt-4 space-y-4">
-          {courses.slice(0, s.courses).map((c, i) => (
-            <div key={c.title} className="rounded-xl border p-4">
-              <div className="flex justify-between">
-                <p className="text-xs font-bold">{c.title}</p>
-                <span className="text-xs font-bold">{Math.max(c.progress - i * 8, 10)}%</span>
-              </div>
-              <div className="mt-3 h-1.5 rounded bg-slate-100">
-                <div
-                  className="h-full rounded bg-indigo-600"
-                  style={{ width: `${Math.max(c.progress - i * 8, 10)}%` }}
-                />
-              </div>
+
+        {tab === "Learning" && (
+          <>
+            <h3 className="mt-6 font-extrabold">Course progress</h3>
+            <div className="mt-4 space-y-4">
+              {(detail?.courses || []).length === 0 ? (
+                <p className="text-xs text-slate-400">No active course enrolments.</p>
+              ) : (
+                (detail?.courses || []).map((c) => (
+                  <div key={c.id} className="rounded-xl border p-4">
+                    <div className="flex justify-between">
+                      <p className="text-xs font-bold">{c.title}</p>
+                      <span className="text-xs font-bold">{c.progress}%</span>
+                    </div>
+                    <div className="mt-3 h-1.5 rounded bg-slate-100">
+                      <div className="h-full rounded bg-indigo-600" style={{ width: `${c.progress}%` }} />
+                    </div>
+                  </div>
+                ))
+              )}
             </div>
-          ))}
-        </div>
-        <h3 className="mt-7 font-extrabold">Recent activity</h3>
-        <div className="mt-4 space-y-4">
-          {[
-            ["Completed “Design Systems”", "Today, 9:42 AM", CheckCircle2],
-            ["Attended live class", "Yesterday, 4:30 PM", Video],
-            ["Scored 92% in quiz", "May 22, 2:18 PM", Target],
-          ].map(([a, b, I]) => (
-            <div key={a as string} className="flex gap-3">
-              <span className="grid size-9 place-items-center rounded-xl bg-indigo-50 text-indigo-600">
-                <I size={16} />
-              </span>
-              <div>
-                <p className="text-xs font-bold">{a as string}</p>
-                <p className="text-[10px] text-slate-400">{b as string}</p>
-              </div>
+          </>
+        )}
+
+        {tab === "Purchases" && (
+          <>
+            <h3 className="mt-6 font-extrabold">Order history</h3>
+            <div className="mt-4 space-y-3">
+              {(detail?.orders || []).length === 0 ? (
+                <p className="text-xs text-slate-400">No orders yet.</p>
+              ) : (
+                (detail?.orders || []).map((o) => (
+                  <div key={o.id} className="flex items-center justify-between rounded-xl border p-4 text-xs">
+                    <div>
+                      <p className="font-bold uppercase">{o.status}</p>
+                      <p className="text-[10px] text-slate-400">{o.created_at}</p>
+                    </div>
+                    <span className="font-extrabold">
+                      {o.currency} {o.total_amount.toLocaleString()}
+                    </span>
+                  </div>
+                ))
+              )}
             </div>
-          ))}
-        </div>
-        <div className="mt-8 flex gap-3">
-          <button className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-indigo-600 py-3 text-xs font-bold text-white">
-            <Mail size={15} />
-            Send message
-          </button>
-          <button className="grid size-11 place-items-center rounded-xl border">
-            <MoreHorizontal size={17} />
-          </button>
-        </div>
+          </>
+        )}
+
+        {tab === "Activity" && (
+          <>
+            <h3 className="mt-6 font-extrabold">Recent activity</h3>
+            <div className="mt-4 space-y-4">
+              {(detail?.activities || []).length === 0 ? (
+                <p className="text-xs text-slate-400">No recorded daily activity yet.</p>
+              ) : (
+                (detail?.activities || []).map((act) => (
+                  <div key={act.date} className="flex gap-3">
+                    <span className="grid size-9 place-items-center rounded-xl bg-indigo-50 text-indigo-600">
+                      <CheckCircle2 size={16} />
+                    </span>
+                    <div>
+                      <p className="text-xs font-bold">
+                        {act.lessons_completed} lessons completed · {act.minutes} min watched
+                      </p>
+                      <p className="text-[10px] text-slate-400">{act.date}</p>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );
@@ -5507,7 +6083,7 @@ function StudentModal({ name, close }: { name: string; close: () => void }) {
 export default function Dashboard({ role }: { role: Role }) {
   const [active, setActive] = useState(role === "admin" ? "Overview" : "My Dashboard");
   const [menu, setMenu] = useState(false);
-  const [profile, setProfile] = useState<string | null>(null);
+  const [profile, setProfile] = useState<number | string | null>(null);
   const [userProfile, setUserProfile] = useState<{ full_name: string; email: string } | null>(null);
   const [enrolledCourses, setEnrolledCourses] = useState<EnrolledCourse[]>([]);
   const [loadingEnrolled, setLoadingEnrolled] = useState(role === "student");
@@ -5588,19 +6164,21 @@ export default function Dashboard({ role }: { role: Role }) {
 
   let content: React.ReactNode;
   if (role === "admin") {
-    if (active === "Overview") content = <AdminOverview openStudent={setProfile} />;
+    if (active === "Overview")
+      content = <AdminOverview openStudent={setProfile} onViewAllStudents={() => navigate("Students")} />;
+    else if (active === "Analytics") content = <AdminAnalyticsPage />;
     else if (active === "Students") content = <StudentsPage openStudent={setProfile} />;
     else if (active === "Courses") content = <CoursesPage />;
     else if (isCommerceSection(active)) content = <CommerceManager section={active} />;
-    else if (active === "Live Classes") content = <LiveClassesPage />;
+    else if (active === "Live Classes") content = <AdminLiveClassesSection />;
     else if (active === "SEO Manager") content = <SeoManagerPage />;
+    else if (active === "Certificates") content = <AdminCertificatesPanel />;
     else if (
       [
         "Instructors",
         "Categories",
         "Course Bundles",
         "Coupons & Discounts",
-        "Certificates",
         "Reviews & Feedback",
         "Blog & Content",
         "Website Settings",
@@ -5644,7 +6222,15 @@ export default function Dashboard({ role }: { role: Role }) {
           onOpenCourse={openStudentCourse}
         />
       );
-    else if (active === "Achievements") content = <Achievements />;
+    else if (active === "Achievements") content = <StudentAchievementsPage />;
+    else if (active === "Certificates") content = <StudentCertificatesPage onOpenCourse={openStudentCourse} />;
+    else if (active === "My Profile")
+      content = (
+        <StudentProfilePage
+          onProfileUpdated={(u) => setUserProfile({ full_name: u.full_name, email: u.email })}
+        />
+      );
+    else if (active === "Settings") content = <StudentSettingsPage />;
     else if (active === "Live Classes") content = <StudentLiveClasses />;
     else content = <GenericAdmin page={active} />;
   }
@@ -5681,7 +6267,7 @@ export default function Dashboard({ role }: { role: Role }) {
           </button>
         ))}
       </nav>
-      {profile && <StudentModal name={profile} close={() => setProfile(null)} />}
+      {profile && <StudentModal studentId={profile} close={() => setProfile(null)} />}
     </div>
   );
 }

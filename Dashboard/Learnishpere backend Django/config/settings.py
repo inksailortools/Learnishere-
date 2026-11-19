@@ -43,6 +43,7 @@ MIDDLEWARE = [
     "django.middleware.common.CommonMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
+    "accounts.middleware.SessionVersionMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
@@ -165,5 +166,13 @@ AWS_S3_ENDPOINT_URL = os.getenv("AWS_S3_ENDPOINT_URL", "").strip() or None
 AWS_S3_PRESIGNED_UPLOAD_TTL = int(os.getenv("AWS_S3_PRESIGNED_UPLOAD_TTL", "900"))
 AWS_S3_PRESIGNED_DOWNLOAD_TTL = int(os.getenv("AWS_S3_PRESIGNED_DOWNLOAD_TTL", "900"))
 AWS_S3_MAX_DOCUMENT_SIZE_BYTES = int(os.getenv("AWS_S3_MAX_DOCUMENT_SIZE_BYTES", str(50 * 1024 * 1024)))
+
+# LiveKit Real-Time Video Classroom Configuration
+LIVEKIT_URL = os.getenv("LIVEKIT_URL", "").strip()
+LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY", "").strip()
+LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET", "").strip()
+LIVEKIT_WEBHOOK_SECRET = os.getenv("LIVEKIT_WEBHOOK_SECRET", LIVEKIT_API_SECRET).strip()
+LIVEKIT_TOKEN_TTL_SECONDS = int(os.getenv("LIVEKIT_TOKEN_TTL_SECONDS", "7200"))
+LIVEKIT_JOIN_WINDOW_MINUTES = int(os.getenv("LIVEKIT_JOIN_WINDOW_MINUTES", "15"))
 
 

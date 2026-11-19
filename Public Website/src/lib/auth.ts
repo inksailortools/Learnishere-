@@ -2,7 +2,8 @@ type AuthUser = {
   id: number;
   email: string;
   full_name: string;
-  role: "student" | "super_admin";
+  role: "student" | "instructor" | "super_admin";
+  avatar_url?: string;
 };
 
 type AuthResponse = {
@@ -80,6 +81,7 @@ export const authApi = {
   verifyEmail: (token: string) => post("verify-email", { token }),
   resetPassword: (uid: string, token: string, password: string) =>
     post("reset-password", { uid, token, password }),
+  logout: () => post("logout", {}),
 };
 
 export type { AuthUser };

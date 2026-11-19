@@ -1232,5 +1232,503 @@ class TestPurchaseModeTests(TestCase):
         self.assertEqual(data2["milestones"]["current_milestone"]["title"], "Halfway Hero")
         self.assertFalse(data2["milestones"]["all_milestones"][4]["achieved"])  # Master not achieved yet
 
+    def test_achievements_and_notifications_lifecycle(self):
+        from .models import AchievementDefinition, Enrollment, StudentAchievement, StudentNotification
+
+        # Unauthenticated rejected
+        self.assertEqual(self.client.get("/api/enrollments/achievements/").status_code, 401)
+        # Student cannot access admin achievement endpoints
+        self.assertEqual(self.client_a.get("/api/admin/achievements/").status_code, 403)
+
+        enrollment, _ = Enrollment.objects.get_or_create(
+            student=self.student_a,
+            course=self.course,
+            defaults={"active": True},
+        )
+
+        # Before completing lessons: First Step is not earned
+        res0 = self.client_a.get("/api/enrollments/achievements/")
+        self.assertEqual(res0.status_code, 200)
+        first_step_0 = next(a for a in res0.json()["achievements"] if a["slug"] == "first-step")
+        self.assertFalse(first_step_0["earned"])
+
+        # Complete lesson 1 -> First Step earned automatically + notification created once
+        self.client_a.post(
+            f"/api/enrollments/my-courses/{enrollment.pk}/lessons/{self.lesson_1.pk}/progress/",
+            data=json.dumps({"position_seconds": 0, "watch_time_delta": 10, "completed": True}),
+            content_type="application/json",
+        )
+        res1 = self.client_a.get("/api/enrollments/achievements/")
+        self.assertEqual(res1.status_code, 200)
+        first_step_1 = next(a for a in res1.json()["achievements"] if a["slug"] == "first-step")
+        self.assertTrue(first_step_1["earned"])
+
+        # Re-evaluating / refreshing does not duplicate awards or notifications
+        self.client_a.get("/api/enrollments/achievements/")
+        self.assertEqual(
+            StudentAchievement.objects.filter(student=self.student_a, achievement__slug="first-step", earned=True).count(),
+            1,
+        )
+        self.assertEqual(
+            StudentNotification.objects.filter(student=self.student_a, dedupe_key="achievement:first-step").count(),
+            1,
+        )
+
+        # Admin can create custom achievement definition
+        admin_create = self.admin_client.post(
+            "/api/admin/achievements/",
+            data=json.dumps({
+                "title": "Two Lessons Pro",
+                "slug": "two-lessons-pro",
+                "description": "Complete 2 lessons.",
+                "category": "lesson_completion",
+                "criteria_type": "lessons_completed",
+                "threshold": 2,
+                "points": 150,
+                "rarity": "rare",
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(admin_create.status_code, 201)
+        self.assertTrue(AchievementDefinition.objects.filter(slug="two-lessons-pro").exists())
+
+    def test_automatic_certificates_security_and_verification(self):
+        from unittest.mock import patch
+        from .models import Certificate, Enrollment
+
+        # Unauthenticated rejected
+        self.assertEqual(self.client.get("/api/enrollments/certificates/").status_code, 401)
+        self.assertEqual(self.client_a.get("/api/admin/certificates/").status_code, 403)
+
+        enrollment, _ = Enrollment.objects.get_or_create(
+            student=self.student_a,
+            course=self.course,
+            defaults={"active": True},
+        )
+
+        # Complete only 1 of 2 lessons -> NOT eligible yet
+        self.client_a.post(
+            f"/api/enrollments/my-courses/{enrollment.pk}/lessons/{self.lesson_1.pk}/progress/",
+            data=json.dumps({"position_seconds": 0, "watch_time_delta": 10, "completed": True}),
+            content_type="application/json",
+        )
+        self.assertEqual(Certificate.objects.filter(student=self.student_a, course=self.course).count(), 0)
+
+        # Simulate PDF generation failure on completing lesson 2 -> recorded safely as failed, retryable
+        with patch("commerce.certificates.generate_certificate_pdf_bytes", side_effect=RuntimeError("PDF engine busy")):
+            self.client_a.post(
+                f"/api/enrollments/my-courses/{enrollment.pk}/lessons/{self.lesson_2.pk}/progress/",
+                data=json.dumps({"position_seconds": 0, "watch_time_delta": 10, "completed": True}),
+                content_type="application/json",
+            )
+        failed_cert = Certificate.objects.get(student=self.student_a, course=self.course)
+        self.assertEqual(failed_cert.status, Certificate.Status.FAILED)
+
+        # Safe retry succeeds without duplicating certificate
+        retry_res = self.client_a.post(f"/api/enrollments/certificates/{failed_cert.pk}/retry/")
+        self.assertEqual(retry_res.status_code, 200)
+        failed_cert.refresh_from_db()
+        self.assertEqual(failed_cert.status, Certificate.Status.ISSUED)
+        self.assertEqual(Certificate.objects.filter(student=self.student_a, course=self.course).count(), 1)
+
+        # Owner can download PDF; other student B is blocked (403)
+        self.assertEqual(self.client_a.get(f"/api/enrollments/certificates/{failed_cert.pk}/download/").status_code, 200)
+        self.assertEqual(self.client_b.get(f"/api/enrollments/certificates/{failed_cert.pk}/download/").status_code, 403)
+
+        # Public verification returns valid without exposing email
+        verify_ok = self.client.get(f"/api/certificates/verify/{failed_cert.verification_token}/")
+        self.assertEqual(verify_ok.status_code, 200)
+        v_body = verify_ok.json()
+        self.assertEqual(v_body["status"], "valid")
+        self.assertEqual(v_body["student_name"], "Student A")
+        self.assertNotIn("student_email", v_body)
+        self.assertNotIn("email", v_body)
+
+        # Admin revokes certificate -> verification returns revoked & download blocked
+        rev = self.admin_client.post(
+            f"/api/admin/certificates/{failed_cert.pk}/revoke/",
+            data=json.dumps({"reason": "Policy test"}),
+            content_type="application/json",
+        )
+        self.assertEqual(rev.status_code, 200)
+        verify_rev = self.client.get(f"/api/certificates/verify/{failed_cert.verification_token}/")
+        self.assertEqual(verify_rev.status_code, 200)
+        self.assertEqual(verify_rev.json()["status"], "revoked")
+        self.assertEqual(self.client_a.get(f"/api/enrollments/certificates/{failed_cert.pk}/download/").status_code, 403)
+        self.assertEqual(self.client.get("/api/certificates/verify/nonexistent-token-999/").status_code, 404)
+
+
+class LiveClassesTests(TestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(
+            email="live.admin@example.com",
+            full_name="Live Admin",
+            password="Secure-Learning-Password-938!",
+            role=User.Role.SUPER_ADMIN,
+            is_email_verified=True,
+            is_staff=True,
+        )
+        self.instructor = User.objects.create_user(
+            email="live.instructor@example.com",
+            full_name="Prof. Vikram",
+            password="Secure-Learning-Password-938!",
+            role=User.Role.INSTRUCTOR,
+            is_email_verified=True,
+        )
+        self.student_enrolled = User.objects.create_user(
+            email="live.student1@example.com",
+            full_name="Enrolled Learner",
+            password="Secure-Learning-Password-938!",
+            is_email_verified=True,
+        )
+        self.student_other = User.objects.create_user(
+            email="live.student2@example.com",
+            full_name="Unenrolled Learner",
+            password="Secure-Learning-Password-938!",
+            is_email_verified=True,
+        )
+        self.course = Course.objects.create(
+            slug="live-react-course",
+            title="Modern React Engineering",
+            category="Frontend",
+            qualification=Course.Qualification.CERTIFICATION,
+            description="React course.",
+            published=True,
+            available=True,
+            purchase_eligible=True,
+            selling_price=Decimal("4999.00"),
+            currency="INR",
+        )
+        Enrollment.objects.create(student=self.student_enrolled, course=self.course, active=True)
+
+        self.admin_client = Client()
+        self.admin_client.force_login(self.admin)
+        self.instructor_client = Client()
+        self.instructor_client.force_login(self.instructor)
+        self.enrolled_client = Client()
+        self.enrolled_client.force_login(self.student_enrolled)
+        self.other_client = Client()
+        self.other_client.force_login(self.student_other)
+
+    def test_live_class_lifecycle_permissions_attendance_and_ics(self):
+        from datetime import timedelta
+        from unittest.mock import patch
+        from django.utils import timezone
+        from .models import LiveClassAttendance, LiveClassReminder, LiveSession
+
+        start_dt = (timezone.now() + timedelta(minutes=5)).isoformat()
+
+        # 1. Student cannot create a live class; student cannot be assigned as instructor
+        self.assertEqual(
+            self.enrolled_client.post(
+                "/api/live-classes/admin/",
+                data=json.dumps({"title": "Hack", "course_id": self.course.pk, "scheduled_start": start_dt}),
+                content_type="application/json",
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.admin_client.post(
+                "/api/live-classes/admin/",
+                data=json.dumps({
+                    "title": "Bad Inst",
+                    "course_id": self.course.pk,
+                    "instructor_id": self.student_enrolled.pk,
+                    "scheduled_start": start_dt,
+                }),
+                content_type="application/json",
+            ).status_code,
+            400,
+        )
+
+        # 2. Admin creates live class
+        create_res = self.admin_client.post(
+            "/api/live-classes/admin/",
+            data=json.dumps({
+                "title": "React Architecture Live Lab",
+                "description": "Deep dive into React state.",
+                "course_id": self.course.pk,
+                "instructor_id": self.instructor.pk,
+                "scheduled_start": start_dt,
+                "duration_minutes": 60,
+                "timezone": "Asia/Kolkata",
+                "allow_student_chat": True,
+                "recording_enabled": True,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        session_id = create_res.json()["session"]["id"]
+
+        # Schedule conflict for same instructor rejected (409)
+        conflict_res = self.admin_client.post(
+            "/api/live-classes/admin/",
+            data=json.dumps({
+                "title": "Overlapping Session",
+                "course_id": self.course.pk,
+                "instructor_id": self.instructor.pk,
+                "scheduled_start": start_dt,
+                "duration_minutes": 45,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(conflict_res.status_code, 409)
+
+        # 3. Enrolment isolation: enrolled student sees class; unenrolled does not
+        self.assertEqual(len(self.enrolled_client.get("/api/live-classes/student/").json()["results"]), 1)
+        self.assertEqual(len(self.other_client.get("/api/live-classes/student/").json()["results"]), 0)
+        self.assertEqual(self.other_client.get(f"/api/live-classes/sessions/{session_id}/details/").status_code, 404)
+
+        # 4. Idempotent reminders & .ics export
+        r1 = self.enrolled_client.post(
+            f"/api/live-classes/sessions/{session_id}/reminders/",
+            data=json.dumps({"reminder_type": "15m"}),
+            content_type="application/json",
+        )
+        r2 = self.enrolled_client.post(
+            f"/api/live-classes/sessions/{session_id}/reminders/",
+            data=json.dumps({"reminder_type": "15m"}),
+            content_type="application/json",
+        )
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(LiveClassReminder.objects.filter(student=self.student_enrolled, session_id=session_id).count(), 1)
+
+        ics = self.enrolled_client.get(f"/api/live-classes/sessions/{session_id}/calendar.ics")
+        self.assertEqual(ics.status_code, 200)
+        self.assertIn("BEGIN:VEVENT", ics.content.decode("utf-8"))
+
+        # 5. Student cannot start session; assigned instructor CAN start session
+        self.assertEqual(self.enrolled_client.post(f"/api/live-classes/sessions/{session_id}/start/").status_code, 403)
+        with override_settings(
+            LIVEKIT_URL="wss://livekit.example.com",
+            LIVEKIT_API_KEY="lk_test_key",
+            LIVEKIT_API_SECRET="lk_test_secret_1234567890",
+        ), patch("commerce.livekit.create_room", return_value={}), patch("commerce.livekit.delete_room", return_value={}):
+            start_res = self.instructor_client.post(f"/api/live-classes/sessions/{session_id}/start/")
+            self.assertEqual(start_res.status_code, 200)
+            self.assertTrue(start_res.json()["connection"]["permissions"]["is_instructor"])
+
+            # Unenrolled student cannot join
+            self.assertEqual(self.other_client.post(f"/api/live-classes/sessions/{session_id}/join/").status_code, 403)
+
+            # Enrolled student joins -> gets least-privilege student token (never instructor)
+            join_res = self.enrolled_client.post(f"/api/live-classes/sessions/{session_id}/join/")
+            self.assertEqual(join_res.status_code, 200)
+            self.assertFalse(join_res.json()["connection"]["permissions"]["is_instructor"])
+            self.assertEqual(LiveClassAttendance.objects.get(session_id=session_id, student=self.student_enrolled).join_count, 1)
+
+            # Student leaves & instructor ends session
+            leave_res = self.enrolled_client.post(f"/api/live-classes/sessions/{session_id}/leave/")
+            self.assertEqual(leave_res.status_code, 200)
+            end_res = self.instructor_client.post(f"/api/live-classes/sessions/{session_id}/end/")
+            self.assertEqual(end_res.status_code, 200)
+            self.assertEqual(end_res.json()["session"]["status"], LiveSession.Status.COMPLETED)
+
+            # Cannot join completed session
+            self.assertEqual(self.enrolled_client.post(f"/api/live-classes/sessions/{session_id}/join/").status_code, 409)
+
+    def test_livekit_webhook_signature_and_recording_access(self):
+        from datetime import timedelta
+        from django.utils import timezone
+        from . import livekit
+        from .models import LiveClass, LiveSession, MuxVideoAsset, StudentNotification
+
+        lc = LiveClass.objects.create(
+            title="Webhook Test Class",
+            course=self.course,
+            instructor=self.instructor,
+            created_by=self.admin,
+            duration_minutes=60,
+        )
+        sess = LiveSession.objects.create(
+            live_class=lc,
+            scheduled_start=timezone.now() - timedelta(hours=1),
+            scheduled_end=timezone.now(),
+            status=LiveSession.Status.LIVE,
+            provider_room_id="ls-live-webhooktest1",
+        )
+
+        # Missing/invalid webhook signature rejected
+        with override_settings(LIVEKIT_WEBHOOK_SECRET="lk_webhook_secret"):
+            self.assertEqual(
+                self.client.post(
+                    "/api/live-classes/webhooks/livekit/",
+                    data=json.dumps({"id": "evt_1", "event": "room_finished", "room": {"name": sess.provider_room_id}}),
+                    content_type="application/json",
+                ).status_code,
+                403,
+            )
+
+        # Valid signed LiveKit webhook processed idempotently
+        body = json.dumps({"id": "evt_1", "event": "room_finished", "room": {"name": sess.provider_room_id}}).encode("utf-8")
+        import hashlib, base64, time
+        sha = base64.b64encode(hashlib.sha256(body).digest()).decode("ascii")
+        jwt_tok = livekit._sign_hs256_jwt({"iss": "lk_test_key", "exp": int(time.time()) + 60, "sha256": sha}, "lk_webhook_secret")
+        with override_settings(LIVEKIT_WEBHOOK_SECRET="lk_webhook_secret"):
+            wh1 = self.client.post("/api/live-classes/webhooks/livekit/", data=body, content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {jwt_tok}")
+            wh2 = self.client.post("/api/live-classes/webhooks/livekit/", data=body, content_type="application/json", HTTP_AUTHORIZATION=f"Bearer {jwt_tok}")
+            self.assertEqual(wh1.status_code, 200)
+            self.assertEqual(wh2.status_code, 200)
+        sess.refresh_from_db()
+        self.assertEqual(sess.status, LiveSession.Status.COMPLETED)
+
+        # Attach Mux recording -> enrolled student gets signed bundle; unenrolled blocked; revoke blocks all
+        mv = MuxVideoAsset.objects.create(
+            filename="recording-1.mp4",
+            course=self.course,
+            status=MuxVideoAsset.Status.READY,
+            asset_id="asset_live_1",
+            playback_id="pb_live_1",
+            playback_policy="signed",
+        )
+        att_res = self.admin_client.post(
+            f"/api/live-classes/sessions/{sess.pk}/recording/",
+            data=json.dumps({"action": "attach", "mux_video_id": str(mv.pk)}),
+            content_type="application/json",
+        )
+        self.assertEqual(att_res.status_code, 200)
+        self.assertTrue(StudentNotification.objects.filter(student=self.student_enrolled, dedupe_key=f"live-recording:{sess.pk}:{self.student_enrolled.pk}").exists())
+        self.assertEqual(self.other_client.get(f"/api/live-classes/sessions/{sess.pk}/recording-playback/").status_code, 404)
+
+        # Revoke recording -> enrolled student blocked
+        self.admin_client.post(
+            f"/api/live-classes/sessions/{sess.pk}/recording/",
+            data=json.dumps({"action": "revoke"}),
+            content_type="application/json",
+        )
+        self.assertEqual(self.enrolled_client.get(f"/api/live-classes/sessions/{sess.pk}/recording-playback/").status_code, 404)
+
+    def test_scheduler_auto_termination_idempotency_and_ended_reasons(self):
+        from datetime import timedelta
+        from .live_lifecycle import reconcile_expired_live_sessions, terminate_live_session
+        from .models import LiveClass, LiveSession, StudentNotification
+
+        lc = LiveClass.objects.create(
+            title="Scheduler Lifecycle Class",
+            course=self.course,
+            instructor=self.instructor,
+            created_by=self.admin,
+            duration_minutes=60,
+        )
+        now = timezone.now()
+        expired_sess = LiveSession.objects.create(
+            live_class=lc,
+            scheduled_start=now - timedelta(minutes=65),
+            scheduled_end=now - timedelta(minutes=5),
+            actual_start=now - timedelta(minutes=65),
+            status=LiveSession.Status.LIVE,
+            provider_room_id="ls-live-expired-1",
+        )
+        active_sess = LiveSession.objects.create(
+            live_class=lc,
+            scheduled_start=now - timedelta(minutes=10),
+            scheduled_end=now + timedelta(minutes=50),
+            actual_start=now - timedelta(minutes=10),
+            status=LiveSession.Status.LIVE,
+            provider_room_id="ls-live-active-1",
+        )
+
+        with patch("commerce.livekit.delete_room", return_value={}):
+            ended_count, _ = reconcile_expired_live_sessions(now=now)
+            self.assertEqual(ended_count, 1)
+
+            # Duplicate scheduler call must be idempotent
+            ended_again, _ = reconcile_expired_live_sessions(now=now)
+            self.assertEqual(ended_again, 0)
+            _, terminated_dup = terminate_live_session(
+                expired_sess.pk,
+                ended_by="administrator",
+                end_reason="Duplicate end",
+            )
+            self.assertFalse(terminated_dup)
+
+        expired_sess.refresh_from_db()
+        active_sess.refresh_from_db()
+        self.assertEqual(expired_sess.status, LiveSession.Status.COMPLETED)
+        self.assertEqual(expired_sess.ended_by, "scheduler")
+        self.assertEqual(
+            expired_sess.end_reason,
+            "This live class has ended because its scheduled time is over.",
+        )
+        self.assertIsNotNone(expired_sess.actual_end)
+        # Ending one session must not affect another live session in the same course
+        self.assertEqual(active_sess.status, LiveSession.Status.LIVE)
+
+        # Single notification created for enrolled student
+        notif_qs = StudentNotification.objects.filter(
+            student=self.student_enrolled,
+            dedupe_key=f"class-ended:{expired_sess.pk}:{self.student_enrolled.pk}",
+        )
+        self.assertEqual(notif_qs.count(), 1)
+        self.assertEqual(notif_qs.first().metadata.get("event_type"), "CLASS_ENDED")
+
+        # Student joining after end is blocked with 409 and end_reason
+        join_res = self.enrolled_client.post(f"/api/live-classes/sessions/{expired_sess.pk}/join/")
+        self.assertEqual(join_res.status_code, 409)
+        self.assertIn("scheduled time is over", join_res.json()["detail"])
+
+        # Student detail endpoint returns ended metadata
+        det_res = self.enrolled_client.get(f"/api/live-classes/sessions/{expired_sess.pk}/details/")
+        self.assertEqual(det_res.status_code, 200)
+        self.assertEqual(det_res.json()["session"]["status"], LiveSession.Status.COMPLETED)
+        self.assertEqual(det_res.json()["session"]["ended_by"], "scheduler")
+
+        # Instructor ending active_sess records instructor end_reason
+        with patch("commerce.livekit.delete_room", return_value={}):
+            inst_end = self.instructor_client.post(f"/api/live-classes/sessions/{active_sess.pk}/end/")
+            self.assertEqual(inst_end.status_code, 200)
+            self.assertEqual(inst_end.json()["session"]["ended_by"], "instructor")
+            self.assertEqual(
+                inst_end.json()["session"]["end_reason"],
+                "Your instructor has ended this live class.",
+            )
+
+    def test_admin_overview_analytics_and_students(self):
+        # Student cannot access admin overview/analytics/students
+        self.assertEqual(self.enrolled_client.get("/api/admin/overview/").status_code, 403)
+        self.assertEqual(self.enrolled_client.get("/api/admin/analytics/").status_code, 403)
+        self.assertEqual(self.enrolled_client.get("/api/admin/students/").status_code, 403)
+
+        # Admin overview & analytics return 200 with structured keys
+        ov = self.admin_client.get("/api/admin/overview/?range=30d")
+        self.assertEqual(ov.status_code, 200)
+        self.assertIn("kpis", ov.json())
+        self.assertIn("revenue_series", ov.json())
+        self.assertIn("engagement_pulse", ov.json())
+
+        an = self.admin_client.get("/api/admin/analytics/?range=30d")
+        self.assertEqual(an.status_code, 200)
+        self.assertIn("summary", an.json())
+        self.assertIn("top_courses", an.json())
+
+        # Admin can list, create, inspect, and toggle student status
+        create_res = self.admin_client.post(
+            "/api/admin/students/",
+            data=json.dumps({"full_name": "New Learner", "email": "newlearner@example.com"}),
+            content_type="application/json",
+        )
+        self.assertEqual(create_res.status_code, 201)
+        new_id = create_res.json()["student"]["id"]
+
+        list_res = self.admin_client.get("/api/admin/students/?q=newlearner")
+        self.assertEqual(list_res.status_code, 200)
+        self.assertEqual(len(list_res.json()["results"]), 1)
+
+        det_res = self.admin_client.get(f"/api/admin/students/{new_id}/")
+        self.assertEqual(det_res.status_code, 200)
+        self.assertEqual(det_res.json()["student"]["email"], "newlearner@example.com")
+
+        patch_res = self.admin_client.patch(
+            f"/api/admin/students/{new_id}/",
+            data=json.dumps({"is_active": False}),
+            content_type="application/json",
+        )
+        self.assertEqual(patch_res.status_code, 200)
+        self.assertFalse(patch_res.json()["is_active"])
+
+
+
+
 
 

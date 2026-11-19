@@ -1,6 +1,14 @@
 "use client";
 
-import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
+import MuxPlayer from "@mux/mux-player-react";
+import {
+  liveApi,
+  LiveKitClassroom,
+  type ClassEndedEvent,
+  type LiveConnectionBundle,
+  type LiveSessionRecord,
+} from "./live-classroom";
 import {
   ArrowLeft,
   Bell,
@@ -40,6 +48,7 @@ type SessionStatus = "upcoming" | "live" | "past" | "cancelled";
 type AttendanceStatus = "Present" | "Absent" | "Late" | "Partial Attendance";
 type LiveSession = {
   id: string;
+  numericId: number;
   title: string;
   course: string;
   instructor: string;
@@ -53,7 +62,58 @@ type LiveSession = {
   attendance: AttendanceStatus;
   recording: "available" | "unavailable" | "none";
   description: string;
+  verifiedSeconds: number;
+  attendancePct: number;
+  eligible: boolean;
+  reminders: string[];
+  raw: LiveSessionRecord;
 };
+
+function mapApiSession(s: LiveSessionRecord): LiveSession {
+  const statusMap: Record<string, SessionStatus> = {
+    scheduled: "upcoming",
+    rescheduled: "upcoming",
+    live: "live",
+    completed: "past",
+    failed: "past",
+    cancelled: "cancelled",
+  };
+  const attMap: Record<string, AttendanceStatus> = {
+    present: "Present",
+    late: "Late",
+    partial: "Partial Attendance",
+    absent: "Absent",
+  };
+  const rec: "available" | "unavailable" | "none" =
+    s.recording_status === "available"
+      ? "available"
+      : s.recording_status === "unavailable" || s.recording_status === "failed" || s.recording_status === "processing"
+      ? "unavailable"
+      : "none";
+
+  return {
+    id: String(s.id),
+    numericId: s.id,
+    title: s.title,
+    course: s.course.title,
+    instructor: s.instructor.name,
+    instructorRole: s.instructor.role,
+    initials: s.instructor.initials,
+    start: new Date(s.scheduled_start),
+    duration: s.duration_minutes,
+    type: s.category || "Live session",
+    status: statusMap[s.status] || "upcoming",
+    participants: s.participants_count,
+    attendance: attMap[s.my_attendance?.status || "absent"] || "Absent",
+    recording: rec,
+    description: s.description || "",
+    verifiedSeconds: s.my_attendance?.verified_seconds ?? 0,
+    attendancePct: s.my_attendance?.percentage ?? 0,
+    eligible: s.my_attendance?.eligible ?? false,
+    reminders: s.my_reminders || [],
+    raw: s,
+  };
+}
 type TabName = "Upcoming" | "Live Now" | "Past Classes" | "Recordings" | "My Attendance";
 type ScreenName =
   | "browse"
@@ -62,6 +122,7 @@ type ScreenName =
   | "lobby"
   | "connecting"
   | "live"
+  | "ended"
   | "summary"
   | "player"
   | "attendance-detail";
@@ -69,171 +130,6 @@ type ModalName = "reminder" | "calendar-add" | "leave" | "notifications" | null;
 type PanelName = "Chat" | "Participants" | "Session info";
 
 const tabs: TabName[] = ["Upcoming", "Live Now", "Past Classes", "Recordings", "My Attendance"];
-
-function createSampleSessions(now: Date): LiveSession[] {
-  const atDay = (offset: number, hour: number, minute: number) => {
-    const date = new Date(now);
-    date.setDate(date.getDate() + offset);
-    date.setHours(hour, minute, 0, 0);
-    return date;
-  };
-  const startsSoon = new Date(now.getTime() + 10 * 60 * 1000);
-  return [
-    {
-      id: "react-patterns",
-      title: "Advanced React Patterns",
-      course: "Modern React Engineering",
-      instructor: "Vikram Joshi",
-      instructorRole: "Senior Frontend Engineer",
-      initials: "VJ",
-      start: startsSoon,
-      duration: 90,
-      type: "Workshop",
-      status: "upcoming",
-      participants: 84,
-      attendance: "Present",
-      recording: "none",
-      description:
-        "Explore composable component APIs, state colocation, and patterns for building resilient React interfaces.",
-    },
-    {
-      id: "usability-lab",
-      title: "Usability Testing Lab",
-      course: "Product Design Masterclass",
-      instructor: "Nisha Rao",
-      instructorRole: "Product Design Lead",
-      initials: "NR",
-      start: atDay(1, 13, 0),
-      duration: 60,
-      type: "Interactive lab",
-      status: "upcoming",
-      participants: 62,
-      attendance: "Present",
-      recording: "none",
-      description:
-        "Practice running moderated usability sessions and turning observed behavior into clear product insights.",
-    },
-    {
-      id: "storytelling",
-      title: "Dashboard Storytelling",
-      course: "Data Analytics & Storytelling",
-      instructor: "Arjun Nair",
-      instructorRole: "Analytics Educator",
-      initials: "AN",
-      start: atDay(3, 16, 30),
-      duration: 75,
-      type: "Lecture",
-      status: "upcoming",
-      participants: 48,
-      attendance: "Present",
-      recording: "none",
-      description:
-        "Learn to structure analytical dashboards so that data leads to a clear and actionable narrative.",
-    },
-    {
-      id: "design-office-hours",
-      title: "Design Critique Office Hours",
-      course: "Product Design Masterclass",
-      instructor: "Nisha Rao",
-      instructorRole: "Product Design Lead",
-      initials: "NR",
-      start: atDay(4, 15, 0),
-      duration: 45,
-      type: "Q&A",
-      status: "cancelled",
-      participants: 31,
-      attendance: "Absent",
-      recording: "none",
-      description:
-        "Bring your latest design work for a focused, supportive critique with the instructor.",
-    },
-    {
-      id: "live-design-systems",
-      title: "Building Accessible Design Systems",
-      course: "Product Design Masterclass",
-      instructor: "Nisha Rao",
-      instructorRole: "Product Design Lead",
-      initials: "NR",
-      start: new Date(now.getTime() - 20 * 60 * 1000),
-      duration: 75,
-      type: "Workshop",
-      status: "live",
-      participants: 56,
-      attendance: "Present",
-      recording: "none",
-      description:
-        "A live walkthrough of accessible components, design tokens, and inclusive documentation.",
-    },
-    {
-      id: "research-foundations",
-      title: "Research Foundations: Ask Better Questions",
-      course: "Product Design Masterclass",
-      instructor: "Nisha Rao",
-      instructorRole: "Product Design Lead",
-      initials: "NR",
-      start: atDay(-2, 11, 0),
-      duration: 60,
-      type: "Lecture",
-      status: "past",
-      participants: 71,
-      attendance: "Present",
-      recording: "available",
-      description:
-        "A practical introduction to research planning, interview guides, and reducing leading questions.",
-    },
-    {
-      id: "analytics-clinic",
-      title: "Analytics Q&A Clinic",
-      course: "Data Analytics & Storytelling",
-      instructor: "Arjun Nair",
-      instructorRole: "Analytics Educator",
-      initials: "AN",
-      start: atDay(-5, 14, 30),
-      duration: 45,
-      type: "Q&A",
-      status: "past",
-      participants: 39,
-      attendance: "Partial Attendance",
-      recording: "available",
-      description:
-        "Bring your questions about metrics, visualization choices, and communicating analytical findings.",
-    },
-    {
-      id: "react-testing",
-      title: "Testing React Applications",
-      course: "Modern React Engineering",
-      instructor: "Vikram Joshi",
-      instructorRole: "Senior Frontend Engineer",
-      initials: "VJ",
-      start: atDay(-8, 10, 0),
-      duration: 90,
-      type: "Workshop",
-      status: "past",
-      participants: 88,
-      attendance: "Absent",
-      recording: "unavailable",
-      description:
-        "An applied session on component tests, user-centric assertions, and dependable test suites.",
-    },
-    {
-      id: "portfolio-review",
-      title: "Portfolio Review: First Impressions",
-      course: "Product Design Masterclass",
-      instructor: "Nisha Rao",
-      instructorRole: "Product Design Lead",
-      initials: "NR",
-      start: atDay(-11, 12, 0),
-      duration: 60,
-      type: "Interactive lab",
-      status: "past",
-      participants: 52,
-      attendance: "Late",
-      recording: "available",
-      description:
-        "A guided portfolio review focused on telling a clear story about your design decisions.",
-    },
-  ];
-}
 
 function formatDate(date: Date, options: Intl.DateTimeFormatOptions = {}) {
   return new Intl.DateTimeFormat(undefined, {
@@ -344,24 +240,154 @@ export default function StudentLiveClasses() {
   const [speakerOn, setSpeakerOn] = useState(true);
   const [micTested, setMicTested] = useState(false);
   const [cameraTested, setCameraTested] = useState(false);
+  const [deviceError, setDeviceError] = useState("");
+  const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const previewStreamRef = useRef<MediaStream | null>(null);
+  const [liveConnection, setLiveConnection] = useState<LiveConnectionBundle | null>(null);
+  const [joinError, setJoinError] = useState("");
+  const [endedEvent, setEndedEvent] = useState<ClassEndedEvent | null>(null);
+  const [leaveSummary, setLeaveSummary] = useState<{ status: string; percentage: number; verified_seconds: number } | null>(null);
+  const [recordingPlayback, setRecordingPlayback] = useState<{ playback_id: string; token: string } | null>(null);
+  const [recordingError, setRecordingError] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [notifItems, setNotifItems] = useState<Array<{ id: number; title: string; message: string; created_at: string }>>([]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState("1×");
   const [attendanceDetail, setAttendanceDetail] = useState(false);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setSessions(createSampleSessions(new Date()));
-      setLoading(false);
-    }, 350);
-    return () => window.clearTimeout(timer);
+  const loadSessions = useCallback(() => {
+    setLoading(true);
+    setLoadError("");
+    liveApi<{ results: LiveSessionRecord[] }>("live-classes/student/")
+      .then((res) => {
+        const mapped = (res.results || []).map(mapApiSession);
+        setSessions(mapped);
+        setReminders(mapped.filter((m) => m.reminders.length > 0).map((m) => m.id));
+      })
+      .catch((err: unknown) => {
+        setLoadError(err instanceof Error ? err.message : "Could not load live classes.");
+      })
+      .finally(() => setLoading(false));
   }, []);
 
   useEffect(() => {
-    if (screen !== "connecting") return;
-    const timer = window.setTimeout(() => setScreen("live"), 800);
-    return () => window.clearTimeout(timer);
+    loadSessions();
+  }, [loadSessions]);
+
+  useEffect(() => {
+    if (screen === "live") return;
+    const refresh = () => {
+      liveApi<{ results: LiveSessionRecord[] }>("live-classes/student/")
+        .then((res) => {
+          const mapped = (res.results || []).map(mapApiSession);
+          setSessions(mapped);
+          setSelected((prev) => (prev ? mapped.find((m) => m.id === prev.id) || prev : prev));
+        })
+        .catch(() => {});
+    };
+    const id = window.setInterval(refresh, 15000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(id);
+      window.removeEventListener("focus", refresh);
+    };
   }, [screen]);
+
+  const stopPreviewStream = useCallback(() => {
+    if (previewStreamRef.current) {
+      previewStreamRef.current.getTracks().forEach((t) => t.stop());
+      previewStreamRef.current = null;
+    }
+    if (previewVideoRef.current) {
+      previewVideoRef.current.srcObject = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (screen !== "lobby") {
+      stopPreviewStream();
+    }
+  }, [screen, stopPreviewStream]);
+
+  const testMediaDevice = async (kind: "mic" | "camera") => {
+    setDeviceError("");
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia) {
+      setDeviceError("Camera/microphone access is not supported in this browser.");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia(
+        kind === "camera" ? { video: true } : { audio: true }
+      );
+      if (kind === "camera") {
+        stopPreviewStream();
+        previewStreamRef.current = stream;
+        if (previewVideoRef.current) {
+          previewVideoRef.current.srcObject = stream;
+        }
+        setCameraTested(true);
+        setCameraOn(true);
+      } else {
+        stream.getTracks().forEach((t) => t.stop());
+        setMicTested(true);
+        setMicOn(true);
+      }
+    } catch {
+      setDeviceError(`Permission denied or no ${kind} device found.`);
+    }
+  };
+
+  useEffect(() => {
+    if (screen !== "connecting" || !selected) return;
+    let active = true;
+    setJoinError("");
+    liveApi<{ session: LiveSessionRecord; connection: LiveConnectionBundle }>(
+      `live-classes/sessions/${selected.numericId}/join/`,
+      { method: "POST" }
+    )
+      .then((res) => {
+        if (!active) return;
+        setLiveConnection(res.connection);
+        setScreen("live");
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setJoinError(err instanceof Error ? err.message : "Could not connect to live classroom.");
+      });
+    return () => {
+      active = false;
+    };
+  }, [screen, selected]);
+
+  useEffect(() => {
+    if (screen !== "player" || !selected) return;
+    setRecordingPlayback(null);
+    setRecordingError("");
+    if (selected.recording !== "available") {
+      setRecordingError("Recording is not available for this session yet.");
+      return;
+    }
+    liveApi<{ playback: { playback_id: string; tokens?: { playback?: string } } }>(
+      `live-classes/sessions/${selected.numericId}/recording-playback/`
+    )
+      .then((res) => {
+        const token = res.playback?.tokens?.playback || "";
+        setRecordingPlayback({ playback_id: res.playback.playback_id, token });
+      })
+      .catch((err: unknown) => {
+        setRecordingError(err instanceof Error ? err.message : "Could not load recording.");
+      });
+  }, [screen, selected]);
+
+  useEffect(() => {
+    if (modal !== "notifications") return;
+    liveApi<{ notifications: Array<{ id: number; title: string; message: string; created_at: string }> }>(
+      "enrollments/notifications/"
+    )
+      .then((res) => setNotifItems(res.notifications || []))
+      .catch(() => {});
+  }, [modal]);
 
   useEffect(() => {
     if (!toast) return;
@@ -445,18 +471,53 @@ export default function StudentLiveClasses() {
     return now >= session.start.getTime() - 15 * 60_000 && now <= getEndTime(session).getTime();
   };
 
-  const addReminder = () => {
+  const addReminder = async () => {
     if (!selected) return;
-    setReminders((current) => [...new Set([...current, selected.id])]);
-    setModal(null);
-    setToast(`Reminder saved for ${selected.title}`);
+    const typeMap: Record<string, string> = {
+      "24 hours before": "24h",
+      "1 hour before": "1h",
+      "15 minutes before": "15m",
+    };
+    const reminderType = typeMap[reminderChoice] || "15m";
+    try {
+      await liveApi(`live-classes/sessions/${selected.numericId}/reminders/`, {
+        method: "POST",
+        body: JSON.stringify({ reminder_type: reminderType }),
+      });
+      setReminders((current) => [...new Set([...current, selected.id])]);
+      setModal(null);
+      setToast(`Reminder (${reminderType}) saved for ${selected.title}`);
+    } catch (err: unknown) {
+      setToast(err instanceof Error ? err.message : "Could not save reminder.");
+    }
   };
 
   const addCalendarEvent = () => {
     if (!selected) return;
+    window.open(`/api/live-classes/sessions/${selected.numericId}/calendar.ics`, "_blank", "noopener,noreferrer");
     setCalendarEvents((current) => [...new Set([...current, selected.id])]);
     setModal(null);
-    setToast("Session added to your calendar");
+    setToast("Calendar invite (.ics) downloaded");
+  };
+
+  const handleLeaveClassroom = async () => {
+    if (!selected) {
+      setScreen("browse");
+      return;
+    }
+    try {
+      const res = await liveApi<{ attendance?: { status: string; percentage: number; verified_seconds: number } }>(
+        `live-classes/sessions/${selected.numericId}/leave/`,
+        { method: "POST" }
+      );
+      if (res.attendance) setLeaveSummary(res.attendance);
+      loadSessions();
+    } catch {
+      // ignore network error on leave
+    }
+    setLiveConnection(null);
+    setModal(null);
+    setScreen("summary");
   };
 
   const sendMessage = (event: FormEvent<HTMLFormElement>) => {
@@ -774,8 +835,8 @@ export default function StudentLiveClasses() {
         </div>
 
         <Panel className="space-y-3 p-3 sm:p-4">
-          <div className="flex flex-col gap-3 lg:flex-row">
-            <label className="relative flex-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <label className="relative min-w-[220px] flex-1 basis-full xl:basis-auto">
               <Search size={15} className="absolute left-3 top-3 text-white/35" />
               <input
                 value={search}
@@ -826,7 +887,7 @@ export default function StudentLiveClasses() {
                   ]
                 : []),
             ].map((filter) => (
-              <label key={filter.label} className="relative min-w-32">
+              <label key={filter.label} className="relative min-w-[125px] flex-1 sm:flex-initial">
                 <Filter size={12} className="pointer-events-none absolute left-2.5 top-3 text-white/30" />
                 <select
                   value={filter.value}
@@ -847,7 +908,7 @@ export default function StudentLiveClasses() {
             <button
               type="button"
               onClick={clearFilters}
-              className="whitespace-nowrap rounded-xl border border-white/10 px-3 py-2 text-[10px] font-bold text-white/50 hover:bg-white/[.04]"
+              className="shrink-0 whitespace-nowrap rounded-xl border border-white/10 px-3 py-2.5 text-[10px] font-bold text-white/60 hover:bg-white/[.04] hover:text-white"
             >
               Clear filters
             </button>
@@ -1247,7 +1308,7 @@ export default function StudentLiveClasses() {
         <button type="button" onClick={() => setScreen("details")} className="inline-flex items-center gap-2 text-xs font-bold text-white/55 hover:text-[#2bffff]"><ArrowLeft size={15} /> Back to session details</button>
         <Panel className="overflow-hidden p-0">
           <div className="border-b border-white/10 p-5 sm:p-7">
-            <p className="text-[10px] font-bold uppercase tracking-widest text-[#2bffff]">Meeting lobby · frontend preview</p>
+            <p className="text-[10px] font-bold uppercase tracking-widest text-[#2bffff]">Meeting lobby · device check</p>
             <h2 className="mt-2 text-2xl font-bold">{selected.title}</h2>
             <p className="mt-1 text-xs text-white/45">{selected.course} · with {selected.instructor}</p>
             <div className="mt-4 flex flex-wrap gap-2"><Tag><CalendarDays size={11} /> {formatDate(selected.start)}</Tag><Tag><Clock3 size={11} /> {formatTime(selected.start)} · {selected.duration} min</Tag><Tag tone={selected.status === "live" ? "red" : "cyan"}>{selected.status === "live" ? "Session live" : "Ready to join"}</Tag></div>
@@ -1255,31 +1316,62 @@ export default function StudentLiveClasses() {
           <div className="grid gap-5 p-5 sm:p-7 lg:grid-cols-[1.4fr_.8fr]">
             <div className="space-y-3">
               <div className="relative grid aspect-video place-items-center overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-br from-[#0a2123] via-[#111924] to-[#241c31]">
-                <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_35%,rgba(43,255,255,.12),transparent_40%)]" />
-                {cameraOn ? <div className="relative grid size-24 place-items-center rounded-full border border-[#2bffff]/30 bg-[#2bffff]/10 text-2xl font-bold text-[#2bffff]">AV</div> : <div className="relative text-center"><Camera size={28} className="mx-auto text-white/35" /><p className="mt-2 text-[11px] text-white/45">Camera preview is simulated</p></div>}
-                <span className="absolute bottom-3 left-3 rounded-lg bg-black/40 px-2.5 py-1.5 text-[10px] font-bold">Aman Verma · You</span>
+                <video
+                  ref={previewVideoRef}
+                  autoPlay
+                  playsInline
+                  muted
+                  className={`size-full object-cover ${cameraOn && cameraTested ? "block" : "hidden"}`}
+                />
+                {(!cameraOn || !cameraTested) && (
+                  <div className="relative text-center">
+                    <Camera size={28} className="mx-auto text-white/35" />
+                    <p className="mt-2 text-[11px] text-white/45">
+                      {deviceError || "Click Test camera below to preview your video"}
+                    </p>
+                  </div>
+                )}
+                <span className="absolute bottom-3 left-3 rounded-lg bg-black/40 px-2.5 py-1.5 text-[10px] font-bold">You</span>
               </div>
               <div className="flex flex-wrap items-center justify-center gap-2">
-                <button type="button" onClick={() => setMicOn((value) => !value)} className={`grid size-11 place-items-center rounded-xl border ${micOn ? "border-[#2bffff]/30 bg-[#2bffff]/10 text-[#2bffff]" : "border-white/10 bg-white/[.04] text-white/65"}`} aria-label={micOn ? "Mute microphone" : "Turn microphone on"}>{micOn ? <Mic size={17} /> : <MicOff size={17} />}</button>
-                <button type="button" onClick={() => setCameraOn((value) => !value)} className={`grid size-11 place-items-center rounded-xl border ${cameraOn ? "border-[#2bffff]/30 bg-[#2bffff]/10 text-[#2bffff]" : "border-white/10 bg-white/[.04] text-white/65"}`} aria-label={cameraOn ? "Turn camera off" : "Turn camera on"}><Camera size={17} /></button>
-                <label className="flex h-11 items-center gap-2 rounded-xl border border-white/10 bg-white/[.04] px-3 text-[10px] text-white/50"><Volume2 size={15} /><select className="max-w-36 bg-transparent text-[10px] text-white/70 outline-none"><option>Default speaker</option><option>Built-in audio</option></select></label>
+                <button
+                  type="button"
+                  disabled={!selected.raw.permissions.allow_student_microphone}
+                  onClick={() => setMicOn((value) => !value)}
+                  className={`grid size-11 place-items-center rounded-xl border ${micOn ? "border-[#2bffff]/30 bg-[#2bffff]/10 text-[#2bffff]" : "border-white/10 bg-white/[.04] text-white/65"} disabled:opacity-40`}
+                  aria-label={micOn ? "Mute microphone" : "Turn microphone on"}
+                >
+                  {micOn ? <Mic size={17} /> : <MicOff size={17} />}
+                </button>
+                <button
+                  type="button"
+                  disabled={!selected.raw.permissions.allow_student_camera}
+                  onClick={() => {
+                    if (!cameraTested) void testMediaDevice("camera");
+                    else setCameraOn((value) => !value);
+                  }}
+                  className={`grid size-11 place-items-center rounded-xl border ${cameraOn ? "border-[#2bffff]/30 bg-[#2bffff]/10 text-[#2bffff]" : "border-white/10 bg-white/[.04] text-white/65"} disabled:opacity-40`}
+                  aria-label={cameraOn ? "Turn camera off" : "Turn camera on"}
+                >
+                  <Camera size={17} />
+                </button>
               </div>
             </div>
             <div className="space-y-4">
               <div className="rounded-2xl border border-white/[.08] p-4">
                 <h3 className="text-sm font-bold">Check your setup</h3>
-                <p className="mt-1 text-[10px] leading-relaxed text-white/40">These controls are a visual prototype and will not request access to your devices.</p>
+                <p className="mt-1 text-[10px] leading-relaxed text-white/40">Verify your browser microphone and camera before entering the LiveKit classroom.</p>
                 <div className="mt-4 space-y-2">
-                  <button type="button" onClick={() => setMicTested(true)} className="flex w-full items-center justify-between rounded-xl bg-white/[.03] p-3 text-left text-[11px] font-semibold"><span className="flex items-center gap-2"><Mic size={14} className="text-[#2bffff]" /> Test microphone</span>{micTested ? <Tag tone="green">Looks good</Tag> : <ChevronRight size={14} />}</button>
-                  <button type="button" onClick={() => setCameraTested(true)} className="flex w-full items-center justify-between rounded-xl bg-white/[.03] p-3 text-left text-[11px] font-semibold"><span className="flex items-center gap-2"><Camera size={14} className="text-[#2bffff]" /> Test camera</span>{cameraTested ? <Tag tone="green">Looks good</Tag> : <ChevronRight size={14} />}</button>
+                  <button type="button" onClick={() => void testMediaDevice("mic")} className="flex w-full items-center justify-between rounded-xl bg-white/[.03] p-3 text-left text-[11px] font-semibold"><span className="flex items-center gap-2"><Mic size={14} className="text-[#2bffff]" /> Test microphone</span>{micTested ? <Tag tone="green">Ready</Tag> : <ChevronRight size={14} />}</button>
+                  <button type="button" onClick={() => void testMediaDevice("camera")} className="flex w-full items-center justify-between rounded-xl bg-white/[.03] p-3 text-left text-[11px] font-semibold"><span className="flex items-center gap-2"><Camera size={14} className="text-[#2bffff]" /> Test camera</span>{cameraTested ? <Tag tone="green">Ready</Tag> : <ChevronRight size={14} />}</button>
                 </div>
+                {deviceError && <p className="mt-2 text-[10px] text-amber-300">{deviceError}</p>}
               </div>
               <div className="rounded-2xl border border-white/[.08] p-4">
                 <h3 className="text-sm font-bold">Before you join</h3>
-                <ul className="mt-3 space-y-2 text-[10px] text-white/50">{["Use headphones for the best audio experience.", "Keep your microphone muted until you speak.", "Be kind and respectful to everyone in the room."].map((item) => <li key={item} className="flex gap-2"><Check size={13} className="shrink-0 text-[#2bffff]" />{item}</li>)}</ul>
+                <ul className="mt-3 space-y-2 text-[10px] text-white/50">{["Use headphones for the best audio experience.", "Keep your microphone muted until you speak.", "Attendance is verified automatically while connected."].map((item) => <li key={item} className="flex gap-2"><Check size={13} className="shrink-0 text-[#2bffff]" />{item}</li>)}</ul>
               </div>
               <ActionButton onClick={() => setScreen("connecting")} className="w-full py-3">Join Session <ChevronRight size={15} /></ActionButton>
-              <p className="text-center text-[9px] text-white/30">Demo only — no video, microphone, or conferencing connection is created.</p>
             </div>
           </div>
         </Panel>
@@ -1291,58 +1383,102 @@ export default function StudentLiveClasses() {
     <Panel className="grid min-h-[65vh] place-items-center text-center">
       <div>
         <div className="mx-auto grid size-16 animate-pulse place-items-center rounded-2xl border border-[#2bffff]/20 bg-[#2bffff]/[.08] text-[#2bffff]"><Radio size={26} /></div>
-        <h2 className="mt-5 text-xl font-bold">Connecting to your live class...</h2>
-        <p className="mt-2 text-xs text-white/45">Preparing your classroom preview.</p>
-        <p className="mt-5 text-[10px] text-white/30">This is a simulated frontend experience.</p>
+        <h2 className="mt-5 text-xl font-bold">{joinError ? "Unable to join classroom" : "Connecting to your live class..."}</h2>
+        <p className="mt-2 text-xs text-white/45">{joinError || "Verifying enrolment and issuing secure LiveKit room token."}</p>
+        {joinError && (
+          <ActionButton secondary onClick={() => setScreen("lobby")} className="mt-5">
+            Back to Lobby
+          </ActionButton>
+        )}
       </div>
     </Panel>
   );
 
+  const handleSessionEnded = useCallback(
+    (event: ClassEndedEvent) => {
+      if (typeof document !== "undefined" && document.fullscreenElement) {
+        void document.exitFullscreen().catch(() => {});
+      }
+      stopPreviewStream();
+      setLiveConnection(null);
+      setEndedEvent(event);
+      setScreen("ended");
+      setToast(event.end_reason || "This live class has ended.");
+      loadSessions();
+    },
+    [loadSessions, stopPreviewStream]
+  );
+
   const renderMeeting = () => {
-    if (!selected) return null;
+    if (!selected || !liveConnection) return null;
     return (
-      <div className={`space-y-4 ${isFullscreen ? "fixed inset-0 z-[70] overflow-auto bg-[#020707] p-3 sm:p-5" : ""}`}>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3"><span className="grid size-9 place-items-center rounded-xl bg-red-400/10 text-red-300"><Radio size={17} /></span><div><h2 className="text-base font-bold">{selected.title}</h2><p className="text-[10px] text-white/40">{selected.course}</p></div></div>
-          <div className="flex items-center gap-2"><Tag tone="red"><span className="size-1.5 animate-pulse rounded-full bg-red-300" /> LIVE · Demo session</Tag><button type="button" onClick={() => setIsFullscreen((value) => !value)} className="grid size-9 place-items-center rounded-xl border border-white/10 hover:bg-white/[.05]" aria-label={isFullscreen ? "Exit full screen" : "Full screen"}><Maximize2 size={15} /></button></div>
-        </div>
-        <div className="grid gap-4 xl:grid-cols-[1fr_320px]">
-          <Panel className="flex min-h-[58vh] flex-col justify-between p-3 sm:p-5">
-            <div className="relative grid flex-1 place-items-center overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-br from-[#0a2426] via-[#141b28] to-[#251c35]">
-              <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_40%,rgba(43,255,255,.12),transparent_45%)]" />
-              <div className="relative text-center"><div className="mx-auto grid size-24 place-items-center rounded-full border border-[#2bffff]/25 bg-[#2bffff]/10 text-2xl font-bold text-[#2bffff]">{selected.initials}</div><p className="mt-3 text-sm font-bold">{selected.instructor}</p><p className="mt-1 text-[10px] text-white/40">Instructor video preview · not connected</p></div>
-              <span className="absolute left-3 top-3 rounded-lg bg-black/40 px-2.5 py-1.5 text-[9px] font-bold text-white/70">{formatTime(selected.start)} · {selected.duration} min</span>
-            </div>
-            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-              <button type="button" onClick={() => setMicOn((value) => !value)} className={`grid size-10 place-items-center rounded-xl border ${micOn ? "border-[#2bffff]/30 bg-[#2bffff]/10 text-[#2bffff]" : "border-white/10 bg-white/[.04] text-white/55"}`} aria-label={micOn ? "Mute microphone" : "Unmute microphone"}>{micOn ? <Mic size={16} /> : <MicOff size={16} />}</button>
-              <button type="button" onClick={() => setCameraOn((value) => !value)} className={`grid size-10 place-items-center rounded-xl border ${cameraOn ? "border-[#2bffff]/30 bg-[#2bffff]/10 text-[#2bffff]" : "border-white/10 bg-white/[.04] text-white/55"}`} aria-label="Toggle camera"><Camera size={16} /></button>
-              <button type="button" onClick={() => setSpeakerOn((value) => !value)} className={`grid size-10 place-items-center rounded-xl border ${speakerOn ? "border-white/10 bg-white/[.04] text-white/55" : "border-amber-400/20 bg-amber-400/10 text-amber-300"}`} aria-label="Toggle speaker">{speakerOn ? <Volume2 size={16} /> : <VolumeX size={16} />}</button>
-              <button type="button" onClick={() => setMeetingPanel("Chat")} className="grid size-10 place-items-center rounded-xl border border-white/10 bg-white/[.04] text-white/55 hover:text-[#2bffff]" aria-label="Open chat"><MessageSquare size={16} /></button>
-              <button type="button" onClick={() => setMeetingPanel("Participants")} className="grid size-10 place-items-center rounded-xl border border-white/10 bg-white/[.04] text-white/55 hover:text-[#2bffff]" aria-label="Open participants"><Users size={16} /></button>
-              <button type="button" onClick={() => setIsFullscreen((value) => !value)} className="grid size-10 place-items-center rounded-xl border border-white/10 bg-white/[.04] text-white/55 hover:text-[#2bffff]" aria-label="Toggle full screen"><Maximize2 size={16} /></button>
-              <button type="button" onClick={() => setModal("leave")} className="rounded-xl bg-red-500/15 px-4 py-2.5 text-[10px] font-bold text-red-300 hover:bg-red-500/25">Leave Class</button>
-            </div>
-          </Panel>
-          <Panel className="flex min-h-[58vh] flex-col p-0">
-            <div className="flex border-b border-white/10 p-2">
-              {(["Participants", "Chat", "Session info"] as PanelName[]).map((panel) => <button key={panel} type="button" onClick={() => setMeetingPanel(panel)} className={`flex-1 rounded-lg px-2 py-2 text-[9px] font-bold ${meetingPanel === panel ? "bg-[#2bffff]/10 text-[#2bffff]" : "text-white/45"}`}>{panel}</button>)}
-            </div>
-            {meetingPanel === "Chat" ? (
-              <>
-                <div className="flex-1 space-y-3 overflow-y-auto p-3">{messages.map((item, index) => <div key={`${item.name}-${index}`} className="flex gap-2"><InstructorAvatar name={item.name} initials={item.initials} size="size-7" /><div className="min-w-0 flex-1 rounded-xl bg-white/[.04] p-2.5"><div className="flex justify-between gap-2"><span className="text-[9px] font-bold">{item.name}</span><span className="text-[8px] text-white/30">{item.time}</span></div><p className="mt-1 break-words text-[10px] text-white/60">{item.text}</p></div></div>)}</div>
-                <form onSubmit={sendMessage} className="flex gap-2 border-t border-white/10 p-3"><input value={message} onChange={(event) => setMessage(event.target.value)} placeholder="Message everyone..." className="min-w-0 flex-1 rounded-lg border border-white/10 bg-white/[.03] px-3 py-2 text-[10px] outline-none focus:border-[#2bffff]/40" /><button type="submit" className="grid size-9 place-items-center rounded-lg bg-[#2bffff] text-black" aria-label="Send message"><Send size={14} /></button></form>
-              </>
-            ) : meetingPanel === "Participants" ? (
-              <div className="flex-1 space-y-1 overflow-y-auto p-3">
-                <div className="mb-3 flex items-center justify-between"><p className="text-[10px] font-bold">In this room</p><Tag>{selected.participants + 2}</Tag></div>
-                {[["Nisha Rao", "NR", "Instructor"], ["Vikram Joshi", "VJ", "Co-instructor"], ["Aman Verma", "AV", "You"], ["Priya Sharma", "PS", "Student"], ["Rohan Mehta", "RM", "Student"], ["Sneha Iyer", "SI", "Student"]].map(([name, initials, role]) => <div key={name} className="flex items-center gap-2 rounded-lg p-2 hover:bg-white/[.03]"><InstructorAvatar name={name} initials={initials} size="size-7" /><span className="flex-1 truncate text-[10px] font-semibold">{name}</span><span className="text-[8px] text-white/35">{role}</span></div>)}
+      <LiveKitClassroom
+        session={selected.raw}
+        connection={liveConnection}
+        initialMicOn={micOn}
+        initialCamOn={cameraOn}
+        onLeave={() => void handleLeaveClassroom()}
+        onSessionEnded={handleSessionEnded}
+      />
+    );
+  };
+
+  const renderEnded = () => {
+    const title = endedEvent?.class_title || selected?.title || "Live Class";
+    const courseTitle = selected?.course || "";
+    const instructorName = selected?.instructor || "Instructor";
+    const startRaw = endedEvent?.actual_start || selected?.raw.actual_start || selected?.raw.scheduled_start;
+    const endRaw = endedEvent?.actual_end || selected?.raw.actual_end || new Date().toISOString();
+    const startDt = startRaw ? new Date(startRaw) : null;
+    const endDt = endRaw ? new Date(endRaw) : null;
+    const durationMins =
+      startDt && endDt && !Number.isNaN(startDt.getTime()) && !Number.isNaN(endDt.getTime())
+        ? Math.max(1, Math.round((endDt.getTime() - startDt.getTime()) / 60000))
+        : selected?.duration || 0;
+    const isCancelled = endedEvent?.event_type === "CLASS_CANCELLED";
+
+    return (
+      <div className="mx-auto max-w-3xl space-y-5">
+        <Panel className="p-6 text-center sm:p-10">
+          <span className="mx-auto grid size-14 place-items-center rounded-2xl border border-[#2bffff]/25 bg-[#2bffff]/10 text-[#2bffff]">
+            <CheckCircle2 size={26} />
+          </span>
+          <p className="mt-4 text-[10px] font-bold uppercase tracking-widest text-[#2bffff]">
+            {isCancelled ? "Session Cancelled" : "Class Ended"}
+          </p>
+          <h2 className="mt-2 text-2xl font-bold text-white">{title}</h2>
+          {courseTitle && <p className="mt-1 text-xs text-white/50">{courseTitle}</p>}
+
+          <div className="mt-5 rounded-xl border border-white/10 bg-white/[.04] px-4 py-3 text-xs font-medium text-white/90">
+            {endedEvent?.end_reason || "This live class has ended."}
+          </div>
+
+          <div className="mt-6 grid gap-3 text-left sm:grid-cols-2">
+            {[
+              ["Instructor", instructorName],
+              ["Session duration", `${durationMins} minutes`],
+              ["Start time", startDt ? startDt.toLocaleString() : "—"],
+              ["Actual end time", endDt ? endDt.toLocaleString() : "—"],
+            ].map(([label, value]) => (
+              <div key={label} className="rounded-xl border border-white/[.08] bg-white/[.02] p-4">
+                <p className="text-[9px] uppercase tracking-wider text-white/40">{label}</p>
+                <p className="mt-1.5 text-sm font-bold text-white">{value}</p>
               </div>
-            ) : (
-              <div className="space-y-3 p-4"><h3 className="text-xs font-bold">Session information</h3><p className="text-[10px] leading-relaxed text-white/45">{selected.description}</p><div className="rounded-xl bg-white/[.03] p-3"><p className="text-[9px] text-white/35">Course</p><p className="mt-1 text-[10px] font-bold">{selected.course}</p></div><div className="rounded-xl bg-white/[.03] p-3"><p className="text-[9px] text-white/35">Instructor</p><p className="mt-1 text-[10px] font-bold">{selected.instructor}</p></div></div>
-            )}
-          </Panel>
-        </div>
-        <p className="text-center text-[9px] text-white/30">Frontend prototype only. No real video stream, device access, or conferencing connection is active.</p>
+            ))}
+          </div>
+
+          <ActionButton
+            onClick={() => {
+              setEndedEvent(null);
+              setScreen("browse");
+              setTab("Past Classes");
+              loadSessions();
+            }}
+            className="mt-7"
+          >
+            <ArrowLeft size={14} /> Return to Student Dashboard
+          </ActionButton>
+        </Panel>
       </div>
     );
   };
@@ -1355,9 +1491,12 @@ export default function StudentLiveClasses() {
         <h2 className="mt-2 text-2xl font-bold">Class summary</h2>
         <p className="mt-2 text-xs text-white/45">{selected.title} · {selected.course}</p>
         <div className="mt-7 grid gap-3 text-left sm:grid-cols-3">
-          {[["Time attended", "42 minutes"], ["Session duration", `${selected.duration} minutes`], ["Attendance status", "Present"]].map(([label, value]) => <div key={label} className="rounded-xl border border-white/[.08] p-4"><p className="text-[9px] uppercase text-white/35">{label}</p><p className="mt-2 text-sm font-bold">{value}</p></div>)}
+          {[
+            ["Time attended", `${Math.round((leaveSummary?.verified_seconds ?? selected.verifiedSeconds) / 60)} minutes`],
+            ["Session duration", `${selected.duration} minutes`],
+            ["Attendance status", (leaveSummary?.status || selected.attendance).toUpperCase()],
+          ].map(([label, value]) => <div key={label} className="rounded-xl border border-white/[.08] p-4"><p className="text-[9px] uppercase text-white/35">{label}</p><p className="mt-2 text-sm font-bold">{value}</p></div>)}
         </div>
-        <p className="mt-5 text-[10px] text-white/35">Your attendance summary is a sample preview and is not saved to an account.</p>
         <ActionButton onClick={() => { setScreen("browse"); setTab("Upcoming"); }} className="mt-6"><ArrowLeft size={14} /> Return to Live Classes</ActionButton>
       </Panel>
     </div>
@@ -1369,17 +1508,27 @@ export default function StudentLiveClasses() {
       <div className="grid gap-5 xl:grid-cols-[1fr_300px]">
         <div className="space-y-4">
           <Panel className="p-3 sm:p-4">
-            <div className="relative grid aspect-video place-items-center overflow-hidden rounded-2xl border border-white/10 bg-gradient-to-br from-[#0a2426] via-[#141b28] to-[#251c35]">
-              <div className="absolute inset-0 bg-[radial-gradient(circle_at_50%_40%,rgba(43,255,255,.1),transparent_45%)]" />
-              <button type="button" onClick={() => setIsPlaying((value) => !value)} aria-label={isPlaying ? "Pause recording" : "Play recording"} className="relative grid size-14 place-items-center rounded-full border border-[#2bffff]/40 bg-black/40 text-[#2bffff]">{isPlaying ? <Pause size={22} /> : <Play size={22} fill="currentColor" />}</button>
-              <span className="absolute bottom-3 left-3 text-[9px] text-white/60">Recording preview · playback is simulated</span>
-              <span className="absolute bottom-3 right-3 text-[9px] text-white/60">18:24 / {selected.duration}:00</span>
-            </div>
-            <div className="mt-3"><div className="h-1.5 cursor-pointer rounded-full bg-white/10" onClick={() => setToast("Playback position updated")}><div className="h-full w-1/3 rounded-full bg-[#2bffff]" /></div><div className="mt-3 flex items-center justify-between"><button type="button" onClick={() => setIsPlaying((value) => !value)} className="flex items-center gap-2 text-[10px] font-bold text-white/60">{isPlaying ? <Pause size={14} /> : <Play size={14} />} {isPlaying ? "Pause" : "Play"}</button><div className="flex items-center gap-2"><select value={playbackSpeed} onChange={(event) => setPlaybackSpeed(event.target.value)} className="rounded-lg border border-white/10 bg-[#071314] px-2 py-1.5 text-[9px] text-white/60"><option>0.75×</option><option>1×</option><option>1.25×</option><option>1.5×</option><option>2×</option></select><button type="button" onClick={() => setIsFullscreen((value) => !value)} className="grid size-8 place-items-center rounded-lg border border-white/10 text-white/50" aria-label="Toggle player full screen"><Maximize2 size={13} /></button></div></div></div>
+            {recordingPlayback?.playback_id ? (
+              <div className="aspect-video overflow-hidden rounded-2xl border border-white/10 bg-black">
+                <MuxPlayer
+                  playbackId={recordingPlayback.playback_id}
+                  tokens={recordingPlayback.token ? { playback: recordingPlayback.token } : undefined}
+                  streamType="on-demand"
+                  style={{ width: "100%", height: "100%" }}
+                />
+              </div>
+            ) : (
+              <div className="relative grid aspect-video place-items-center overflow-hidden rounded-2xl border border-white/10 bg-[#051214] p-6 text-center">
+                <div>
+                  <MonitorPlay size={32} className="mx-auto text-[#2bffff]/60" />
+                  <p className="mt-3 text-sm font-bold text-white">{recordingError || "Loading secure Mux recording..."}</p>
+                </div>
+              </div>
+            )}
           </Panel>
-          <Panel><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-lg font-bold">{selected.title}</h2><p className="mt-1 text-xs text-white/45">{selected.course}</p></div><Tag tone="green">Available</Tag></div><div className="mt-4 flex items-center gap-3 border-t border-white/[.08] pt-4"><InstructorAvatar name={selected.instructor} initials={selected.initials} /><div><p className="text-[11px] font-bold">{selected.instructor}</p><p className="mt-1 text-[9px] text-white/40">Recorded {formatDate(selected.start)}</p></div><span className="ml-auto text-[10px] text-white/40">{selected.duration} minutes</span></div><p className="mt-4 text-[11px] leading-relaxed text-white/50">{selected.description}</p></Panel>
+          <Panel><div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="text-lg font-bold">{selected.title}</h2><p className="mt-1 text-xs text-white/45">{selected.course}</p></div><Tag tone={selected.recording === "available" ? "green" : "amber"}>{selected.recording === "available" ? "Available" : "Processing / Unavailable"}</Tag></div><div className="mt-4 flex items-center gap-3 border-t border-white/[.08] pt-4"><InstructorAvatar name={selected.instructor} initials={selected.initials} /><div><p className="text-[11px] font-bold">{selected.instructor}</p><p className="mt-1 text-[9px] text-white/40">Recorded {formatDate(selected.start)}</p></div><span className="ml-auto text-[10px] text-white/40">{selected.duration} minutes</span></div><p className="mt-4 text-[11px] leading-relaxed text-white/50">{selected.description}</p></Panel>
         </div>
-        <Panel><h3 className="font-bold">Related recordings</h3><div className="mt-3 space-y-2">{recordingSessions.filter((session) => session.id !== selected.id && session.recording === "available").map((session) => <button key={session.id} type="button" onClick={() => setSelected(session)} className="flex w-full items-center gap-3 rounded-xl border border-white/[.07] p-2 text-left hover:bg-white/[.03]"><span className="grid size-12 place-items-center rounded-lg bg-gradient-to-br from-[#063234] to-[#271d38] text-[#2bffff]"><Play size={15} /></span><span className="min-w-0 flex-1"><span className="block truncate text-[10px] font-bold">{session.title}</span><span className="mt-1 block text-[9px] text-white/40">{session.course} · {session.duration} min</span></span><ChevronRight size={13} className="text-white/35" /></button>)}</div><button type="button" onClick={() => setToast("Recording notes are ready to view")} className="mt-4 flex items-center gap-2 text-[10px] font-bold text-[#2bffff]"><Download size={13} /> Download session notes</button></Panel>
+        <Panel><h3 className="font-bold">Related recordings</h3><div className="mt-3 space-y-2">{recordingSessions.filter((session) => session.id !== selected.id && session.recording === "available").map((session) => <button key={session.id} type="button" onClick={() => setSelected(session)} className="flex w-full items-center gap-3 rounded-xl border border-white/[.07] p-2 text-left hover:bg-white/[.03]"><span className="grid size-12 place-items-center rounded-lg bg-gradient-to-br from-[#063234] to-[#271d38] text-[#2bffff]"><Play size={15} /></span><span className="min-w-0 flex-1"><span className="block truncate text-[10px] font-bold">{session.title}</span><span className="mt-1 block text-[9px] text-white/40">{session.course} · {session.duration} min</span></span><ChevronRight size={13} className="text-white/35" /></button>)}</div></Panel>
       </div>
     </div>
   ) : null;
@@ -1389,8 +1538,14 @@ export default function StudentLiveClasses() {
       <button type="button" onClick={() => { setScreen("browse"); setTab("My Attendance"); }} className="inline-flex items-center gap-2 text-xs font-bold text-white/55 hover:text-[#2bffff]"><ArrowLeft size={15} /> Back to attendance</button>
       <Panel>
         <div className="flex flex-wrap items-start justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-widest text-[#2bffff]">Attendance details</p><h2 className="mt-2 text-xl font-bold">{selected.title}</h2><p className="mt-1 text-xs text-white/45">{selected.course}</p></div><Tag tone={selected.attendance === "Absent" ? "amber" : "green"}>{selected.attendance}</Tag></div>
-        <div className="mt-5 grid gap-3 sm:grid-cols-2">{[["Instructor", selected.instructor], ["Date", formatDate(selected.start)], ["Scheduled duration", `${selected.duration} minutes`], ["Time attended", selected.attendance === "Absent" ? "0 minutes" : selected.attendance === "Partial Attendance" ? "32 minutes" : `${selected.duration} minutes`]].map(([label, value]) => <div key={label} className="rounded-xl border border-white/[.07] p-3"><p className="text-[9px] uppercase text-white/35">{label}</p><p className="mt-1.5 text-xs font-bold">{value}</p></div>)}</div>
-        <p className="mt-4 text-[10px] text-white/40">Attendance details shown here are sample UI data for this frontend prototype.</p>
+        <div className="mt-5 grid gap-3 sm:grid-cols-2">
+          {[
+            ["Instructor", selected.instructor],
+            ["Date", formatDate(selected.start)],
+            ["Scheduled duration", `${selected.duration} minutes`],
+            ["Verified attendance", `${Math.round(selected.verifiedSeconds / 60)} minutes (${selected.attendancePct}%)`],
+          ].map(([label, value]) => <div key={label} className="rounded-xl border border-white/[.07] p-3"><p className="text-[9px] uppercase text-white/35">{label}</p><p className="mt-1.5 text-xs font-bold">{value}</p></div>)}
+        </div>
       </Panel>
       {attendanceDetail && <ActionButton onClick={() => openDetails(selected, "attendance-detail")} secondary>View Session Details</ActionButton>}
     </div>
@@ -1403,6 +1558,7 @@ export default function StudentLiveClasses() {
   else if (screen === "lobby") content = renderLobby();
   else if (screen === "connecting") content = renderConnecting();
   else if (screen === "live") content = renderMeeting();
+  else if (screen === "ended") content = renderEnded();
   else if (screen === "summary") content = renderSummary();
   else if (screen === "player") content = renderPlayer();
   else content = renderAttendanceDetail();
@@ -1423,17 +1579,16 @@ export default function StudentLiveClasses() {
       {modal === "calendar-add" && selected && (
         <div className="fixed inset-0 z-[90] grid place-items-center bg-black/70 p-3 backdrop-blur-sm">
           <div role="dialog" aria-modal="true" aria-labelledby="calendar-add-title" className="w-full max-w-md rounded-[24px] border border-[#2bffff]/15 bg-[#061011] p-5 shadow-2xl sm:p-6">
-            <div className="flex items-start justify-between"><div><h2 id="calendar-add-title" className="text-lg font-bold">Add to calendar</h2><p className="mt-1 text-[11px] text-white/45">Confirm this session for your schedule.</p></div><button type="button" onClick={() => setModal(null)} className="grid size-8 place-items-center rounded-lg border border-white/10" aria-label="Close calendar confirmation"><X size={15} /></button></div>
+            <div className="flex items-start justify-between"><div><h2 id="calendar-add-title" className="text-lg font-bold">Add to calendar</h2><p className="mt-1 text-[11px] text-white/45">Download a standard .ics calendar invite for your calendar app.</p></div><button type="button" onClick={() => setModal(null)} className="grid size-8 place-items-center rounded-lg border border-white/10" aria-label="Close calendar confirmation"><X size={15} /></button></div>
             <div className="mt-4 rounded-xl border border-white/[.08] p-4"><p className="text-sm font-bold">{selected.title}</p><p className="mt-1 text-[11px] text-white/45">{formatDate(selected.start)} · {formatTime(selected.start)} · {selected.duration} min</p><p className="mt-2 text-[10px] text-white/35">{selected.course} · {selected.instructor}</p></div>
-            <p className="mt-3 text-[10px] text-white/35">Calendar changes are stored only in this frontend preview.</p>
-            <div className="mt-5 flex justify-end gap-2"><ActionButton secondary onClick={() => setModal(null)}>Cancel</ActionButton><ActionButton onClick={addCalendarEvent} disabled={calendarEvents.includes(selected.id)}>{calendarEvents.includes(selected.id) ? <><Check size={14} /> Added</> : "Add event"}</ActionButton></div>
+            <div className="mt-5 flex justify-end gap-2"><ActionButton secondary onClick={() => setModal(null)}>Cancel</ActionButton><ActionButton onClick={addCalendarEvent}><Download size={14} /> Download .ics</ActionButton></div>
           </div>
         </div>
       )}
       {modal === "leave" && (
         <div className="fixed inset-0 z-[90] grid place-items-center bg-black/70 p-3 backdrop-blur-sm">
           <div role="dialog" aria-modal="true" aria-labelledby="leave-title" className="w-full max-w-sm rounded-[24px] border border-white/10 bg-[#061011] p-5 shadow-2xl">
-            <span className="grid size-10 place-items-center rounded-xl bg-red-400/10 text-red-300"><X size={18} /></span><h2 id="leave-title" className="mt-4 text-lg font-bold">Leave this class?</h2><p className="mt-2 text-xs leading-relaxed text-white/45">You can rejoin while the class is live. Your attendance summary will be shown next.</p><div className="mt-5 flex justify-end gap-2"><ActionButton secondary onClick={() => setModal(null)}>Stay in class</ActionButton><button type="button" onClick={() => { setModal(null); setScreen("summary"); }} className="rounded-xl bg-red-400/15 px-4 py-2.5 text-xs font-bold text-red-200 hover:bg-red-400/25">Leave Class</button></div>
+            <span className="grid size-10 place-items-center rounded-xl bg-red-400/10 text-red-300"><X size={18} /></span><h2 id="leave-title" className="mt-4 text-lg font-bold">Leave this class?</h2><p className="mt-2 text-xs leading-relaxed text-white/45">You can rejoin while the class is live. Your attendance summary will be shown next.</p><div className="mt-5 flex justify-end gap-2"><ActionButton secondary onClick={() => setModal(null)}>Stay in class</ActionButton><button type="button" onClick={() => void handleLeaveClassroom()} className="rounded-xl bg-red-400/15 px-4 py-2.5 text-xs font-bold text-red-200 hover:bg-red-400/25">Leave Class</button></div>
           </div>
         </div>
       )}
@@ -1441,7 +1596,18 @@ export default function StudentLiveClasses() {
         <div className="fixed inset-0 z-[90] grid place-items-center bg-black/70 p-3 backdrop-blur-sm">
           <div role="dialog" aria-modal="true" aria-labelledby="notifications-title" className="w-full max-w-md rounded-[24px] border border-[#2bffff]/15 bg-[#061011] p-5 shadow-2xl">
             <div className="flex items-start justify-between"><div><h2 id="notifications-title" className="text-lg font-bold">Notifications</h2><p className="mt-1 text-[11px] text-white/45">Updates for your live classes</p></div><button type="button" onClick={() => setModal(null)} className="grid size-8 place-items-center rounded-lg border border-white/10" aria-label="Close notifications"><X size={15} /></button></div>
-            <div className="mt-4 space-y-2">{["Your live class starts in one hour.", "Your instructor has updated a session.", "Your live class starts in 15 minutes.", "A new class recording is available."].map((item, index) => <div key={item} className="flex gap-3 rounded-xl border border-white/[.07] p-3"><span className="grid size-8 shrink-0 place-items-center rounded-lg bg-[#2bffff]/10 text-[#2bffff]">{index === 3 ? <MonitorPlay size={15} /> : <Bell size={15} />}</span><div><p className="text-[11px] font-semibold">{item}</p><p className="mt-1 text-[9px] text-white/35">{index === 0 ? "Today · 9:30 AM" : `${index + 1}h ago`}</p></div></div>)}</div>
+            <div className="mt-4 max-h-72 space-y-2 overflow-y-auto">
+              {notifItems.length === 0 ? (
+                <p className="py-6 text-center text-xs text-white/45">No live class notifications yet.</p>
+              ) : (
+                notifItems.map((item) => (
+                  <div key={item.id} className="flex gap-3 rounded-xl border border-white/[.07] p-3">
+                    <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-[#2bffff]/10 text-[#2bffff]"><Bell size={15} /></span>
+                    <div><p className="text-[11px] font-semibold">{item.title}</p><p className="mt-0.5 text-[10px] text-white/55">{item.message}</p><p className="mt-1 text-[9px] text-white/35">{new Date(item.created_at).toLocaleString()}</p></div>
+                  </div>
+                ))
+              )}
+            </div>
             <ActionButton onClick={() => setModal(null)} className="mt-4 w-full">Done</ActionButton>
           </div>
         </div>

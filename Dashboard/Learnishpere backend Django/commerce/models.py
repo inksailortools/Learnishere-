@@ -167,6 +167,8 @@ class MuxVideoAsset(models.Model):
     class Meta:
         ordering = ("-created_at",)
 
+
+
     def __str__(self):
         return f"{self.filename or self.asset_id or self.upload_id} ({self.status})"
 
@@ -268,6 +270,8 @@ class CourseResourceDocument(models.Model):
     class Meta:
         ordering = ("-created_at",)
 
+
+
     def __str__(self):
         return f"{self.title} ({self.filename})"
 
@@ -337,6 +341,8 @@ class Order(models.Model):
 
     class Meta:
         ordering = ("-created_at",)
+
+
         constraints = [
             models.UniqueConstraint(
                 fields=("student", "checkout_key"),
@@ -429,6 +435,8 @@ class LessonProgress(models.Model):
     completion_percentage = models.PositiveSmallIntegerField(default=0)
     completed = models.BooleanField(default=False)
     completed_at = models.DateTimeField(null=True, blank=True)
+    quiz_score = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    quiz_passed = models.BooleanField(default=False)
     last_watched_at = models.DateTimeField(auto_now=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -476,6 +484,8 @@ class VideoAuditLog(models.Model):
 
 
 
+
+
 class Refund(models.Model):
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -519,4 +529,462 @@ class StudentDailyActivity(models.Model):
 
     def __str__(self):
         return f"{self.student.email} · {self.date} ({self.watch_time_seconds}s, {self.lessons_completed} lessons)"
+
+
+class AchievementDefinition(models.Model):
+    class Category(models.TextChoices):
+        CONSISTENCY = "consistency", "Learning consistency"
+        COURSE_COMPLETION = "course_completion", "Course completion"
+        LESSON_COMPLETION = "lesson_completion", "Lesson completion"
+        STUDY_TIME = "study_time", "Study time"
+        QUIZ_PERFORMANCE = "quiz_performance", "Quiz performance"
+        MILESTONE = "milestone", "Learning milestones"
+        STREAK = "streak", "Learning streaks"
+
+    class CriteriaType(models.TextChoices):
+        LESSONS_COMPLETED = "lessons_completed", "Completed lessons count"
+        COURSES_ENROLLED = "courses_enrolled", "Enrolled courses count"
+        COURSES_COMPLETED = "courses_completed", "Completed courses count"
+        STUDY_MINUTES = "study_minutes", "Verified study minutes"
+        STREAK_DAYS = "streak_days", "Consecutive streak days"
+        QUIZZES_PASSED = "quizzes_passed", "Passed quizzes count"
+        PERFECT_QUIZ = "perfect_quiz", "Perfect quiz scores (100%)"
+
+    class Rarity(models.TextChoices):
+        COMMON = "common", "Common"
+        RARE = "rare", "Rare"
+        EPIC = "epic", "Epic"
+        LEGENDARY = "legendary", "Legendary"
+
+    slug = models.SlugField(unique=True, max_length=100)
+    title = models.CharField(max_length=120)
+    description = models.TextField()
+    category = models.CharField(max_length=32, choices=Category.choices, default=Category.MILESTONE)
+    criteria_type = models.CharField(max_length=32, choices=CriteriaType.choices)
+    threshold = models.PositiveIntegerField(default=1, validators=[MinValueValidator(1)])
+    points = models.PositiveIntegerField(default=100)
+    rarity = models.CharField(max_length=20, choices=Rarity.choices, default=Rarity.COMMON)
+    icon_name = models.CharField(max_length=40, default="award")
+    is_active = models.BooleanField(default=True)
+    display_order = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("display_order", "id")
+
+    def __str__(self):
+        return f"{self.title} ({self.criteria_type} >= {self.threshold})"
+
+
+class StudentAchievement(models.Model):
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="achievements",
+        on_delete=models.CASCADE,
+    )
+    achievement = models.ForeignKey(
+        AchievementDefinition,
+        related_name="student_records",
+        on_delete=models.CASCADE,
+    )
+    current_progress = models.PositiveIntegerField(default=0)
+    target_value = models.PositiveIntegerField(default=1)
+    earned = models.BooleanField(default=False)
+    earned_at = models.DateTimeField(null=True, blank=True)
+    notified_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-earned", "achievement__display_order", "achievement__id")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("student", "achievement"),
+                name="unique_student_achievement",
+            )
+        ]
+
+    def __str__(self):
+        state = "Earned" if self.earned else f"{self.current_progress}/{self.target_value}"
+        return f"{self.student.email} · {self.achievement.title} ({state})"
+
+
+class StudentNotification(models.Model):
+    class Kind(models.TextChoices):
+        ACHIEVEMENT = "achievement", "Achievement"
+        CERTIFICATE = "certificate", "Certificate"
+        COURSE = "course", "Course"
+        SECURITY = "security", "Security"
+        SYSTEM = "system", "System"
+
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="notifications",
+        on_delete=models.CASCADE,
+    )
+    kind = models.CharField(max_length=24, choices=Kind.choices, default=Kind.SYSTEM)
+    title = models.CharField(max_length=200)
+    message = models.TextField()
+    icon = models.CharField(max_length=40, blank=True, default="bell")
+    metadata = models.JSONField(default=dict, blank=True)
+    dedupe_key = models.CharField(max_length=160, blank=True, default="", db_index=True)
+    is_read = models.BooleanField(default=False)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+        indexes = [
+            models.Index(fields=("student", "is_read", "-created_at")),
+        ]
+
+    def __str__(self):
+        return f"{self.student.email} · {self.title}"
+
+
+class Certificate(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        ISSUED = "issued", "Issued"
+        FAILED = "failed", "Failed"
+        REVOKED = "revoked", "Revoked"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="certificates",
+        on_delete=models.PROTECT,
+    )
+    course = models.ForeignKey(
+        Course,
+        related_name="certificates",
+        on_delete=models.PROTECT,
+    )
+    enrollment = models.OneToOneField(
+        Enrollment,
+        related_name="certificate",
+        on_delete=models.PROTECT,
+    )
+    certificate_number = models.CharField(max_length=40, unique=True, db_index=True)
+    verification_token = models.CharField(max_length=64, unique=True, db_index=True)
+    student_name_snapshot = models.CharField(max_length=200)
+    course_title_snapshot = models.CharField(max_length=200)
+    qualification_snapshot = models.CharField(max_length=80, blank=True, default="")
+    issuer_name = models.CharField(max_length=160, default="LearnIsphere")
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    s3_key = models.CharField(max_length=500, blank=True, default="")
+    local_storage_path = models.CharField(max_length=500, blank=True, default="")
+    pdf_size_bytes = models.PositiveIntegerField(default=0)
+    generation_error = models.TextField(blank=True, default="")
+    completion_date = models.DateTimeField()
+    issued_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    revoked_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="revoked_certificates",
+        on_delete=models.SET_NULL,
+    )
+    revocation_reason = models.CharField(max_length=500, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-issued_at", "-created_at")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("student", "course"),
+                name="unique_student_course_certificate",
+            )
+        ]
+
+    def __str__(self):
+        return f"{self.certificate_number} · {self.student_name_snapshot} · {self.status}"
+
+
+class CertificateAuditLog(models.Model):
+    certificate = models.ForeignKey(
+        Certificate,
+        related_name="audit_logs",
+        on_delete=models.CASCADE,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="certificate_audit_logs",
+        on_delete=models.SET_NULL,
+    )
+    action = models.CharField(max_length=60)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+class LiveClass(models.Model):
+    class Status(models.TextChoices):
+        ACTIVE = "active", "Active"
+        PAUSED = "paused", "Paused"
+        ARCHIVED = "archived", "Archived"
+
+    class Visibility(models.TextChoices):
+        ENROLLED = "enrolled", "Enrolled students"
+        PUBLIC_PREVIEW = "public_preview", "Course preview"
+        PRIVATE = "private", "Private invite"
+
+    title = models.CharField(max_length=200)
+    description = models.TextField(blank=True)
+    course = models.ForeignKey(
+        Course,
+        related_name="live_classes",
+        on_delete=models.PROTECT,
+    )
+    instructor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="instructed_live_classes",
+        on_delete=models.PROTECT,
+    )
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="created_live_classes",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+    )
+    category = models.CharField(max_length=80, blank=True, default="Live workshop")
+    timezone = models.CharField(max_length=64, default="Asia/Kolkata")
+    duration_minutes = models.PositiveIntegerField(default=60, validators=[MinValueValidator(5)])
+    recurrence_rule = models.CharField(max_length=120, blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.ACTIVE)
+    visibility = models.CharField(max_length=20, choices=Visibility.choices, default=Visibility.ENROLLED)
+    max_participants = models.PositiveIntegerField(default=100, validators=[MinValueValidator(1)])
+    allow_student_camera = models.BooleanField(default=True)
+    allow_student_microphone = models.BooleanField(default=True)
+    allow_student_chat = models.BooleanField(default=True)
+    allow_screen_sharing = models.BooleanField(default=False)
+    recording_enabled = models.BooleanField(default=True)
+    attendance_threshold_pct = models.PositiveSmallIntegerField(default=60)
+    min_attendance_minutes = models.PositiveSmallIntegerField(default=10)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+    def __str__(self):
+        return f"{self.title} ({self.course.title})"
+
+
+class LiveSession(models.Model):
+    class Status(models.TextChoices):
+        SCHEDULED = "scheduled", "Scheduled"
+        LIVE = "live", "Live"
+        COMPLETED = "completed", "Completed"
+        CANCELLED = "cancelled", "Cancelled"
+        RESCHEDULED = "rescheduled", "Rescheduled"
+        FAILED = "failed", "Failed"
+
+    class RecordingStatus(models.TextChoices):
+        NONE = "none", "None"
+        PENDING = "pending", "Pending"
+        PROCESSING = "processing", "Processing"
+        AVAILABLE = "available", "Available"
+        UNAVAILABLE = "unavailable", "Unavailable"
+        FAILED = "failed", "Failed"
+
+    live_class = models.ForeignKey(
+        LiveClass,
+        related_name="sessions",
+        on_delete=models.CASCADE,
+    )
+    scheduled_start = models.DateTimeField(db_index=True)
+    scheduled_end = models.DateTimeField()
+    actual_start = models.DateTimeField(null=True, blank=True)
+    actual_end = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.SCHEDULED, db_index=True)
+    provider = models.CharField(max_length=32, default="livekit")
+    provider_room_id = models.CharField(max_length=160, unique=True, db_index=True)
+    recording_status = models.CharField(
+        max_length=20,
+        choices=RecordingStatus.choices,
+        default=RecordingStatus.NONE,
+    )
+    cancellation_reason = models.CharField(max_length=500, blank=True, default="")
+    ended_by = models.CharField(max_length=24, blank=True, default="")
+    end_reason = models.CharField(max_length=500, blank=True, default="")
+    join_window_minutes = models.PositiveSmallIntegerField(default=15)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("scheduled_start",)
+        indexes = [
+            models.Index(fields=("status", "scheduled_start")),
+        ]
+
+    def __str__(self):
+        return f"{self.live_class.title} · {self.scheduled_start.isoformat()} ({self.status})"
+
+
+class LiveClassAttendance(models.Model):
+    class AttendanceStatus(models.TextChoices):
+        PRESENT = "present", "Present"
+        LATE = "late", "Late"
+        PARTIAL = "partial", "Partial Attendance"
+        ABSENT = "absent", "Absent"
+
+    session = models.ForeignKey(
+        LiveSession,
+        related_name="attendances",
+        on_delete=models.CASCADE,
+    )
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="live_attendances",
+        on_delete=models.CASCADE,
+    )
+    joined_at = models.DateTimeField(null=True, blank=True)
+    last_seen_at = models.DateTimeField(null=True, blank=True)
+    left_at = models.DateTimeField(null=True, blank=True)
+    total_verified_attendance_seconds = models.PositiveIntegerField(default=0)
+    attendance_status = models.CharField(
+        max_length=20,
+        choices=AttendanceStatus.choices,
+        default=AttendanceStatus.ABSENT,
+    )
+    attendance_percentage = models.PositiveSmallIntegerField(default=0)
+    eligible = models.BooleanField(default=False)
+    join_count = models.PositiveIntegerField(default=0)
+    currently_connected = models.BooleanField(default=False)
+    corrected_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="corrected_live_attendances",
+        on_delete=models.SET_NULL,
+    )
+    correction_note = models.CharField(max_length=300, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-updated_at",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=("session", "student"),
+                name="unique_session_student_attendance",
+            )
+        ]
+
+
+class LiveClassReminder(models.Model):
+    class ReminderType(models.TextChoices):
+        H24 = "24h", "24 hours before"
+        H1 = "1h", "1 hour before"
+        M15 = "15m", "15 minutes before"
+
+    class NotificationStatus(models.TextChoices):
+        PENDING = "pending", "Pending"
+        SENT = "sent", "Sent"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    student = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        related_name="live_reminders",
+        on_delete=models.CASCADE,
+    )
+    session = models.ForeignKey(
+        LiveSession,
+        related_name="reminders",
+        on_delete=models.CASCADE,
+    )
+    reminder_type = models.CharField(max_length=12, choices=ReminderType.choices, default=ReminderType.M15)
+    scheduled_notification_time = models.DateTimeField(db_index=True)
+    notification_status = models.CharField(
+        max_length=16,
+        choices=NotificationStatus.choices,
+        default=NotificationStatus.PENDING,
+    )
+    sent_at = models.DateTimeField(null=True, blank=True)
+    error_message = models.CharField(max_length=300, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("scheduled_notification_time",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=("student", "session", "reminder_type"),
+                name="unique_student_session_reminder",
+            )
+        ]
+
+
+class LiveRecording(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        PROCESSING = "processing", "Processing"
+        READY = "ready", "Ready"
+        FAILED = "failed", "Failed"
+        REVOKED = "revoked", "Revoked"
+
+    session = models.ForeignKey(
+        LiveSession,
+        related_name="recordings",
+        on_delete=models.CASCADE,
+    )
+    provider = models.CharField(max_length=32, default="livekit")
+    provider_recording_id = models.CharField(max_length=160, unique=True, null=True, blank=True)
+    mux_video = models.ForeignKey(
+        MuxVideoAsset,
+        null=True,
+        blank=True,
+        related_name="live_recordings",
+        on_delete=models.SET_NULL,
+    )
+    recording_status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    duration_seconds = models.PositiveIntegerField(default=0)
+    storage_reference = models.CharField(max_length=500, blank=True, default="")
+    processing_error = models.TextField(blank=True, default="")
+    revoked_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+class LiveClassAuditLog(models.Model):
+    live_class = models.ForeignKey(
+        LiveClass,
+        null=True,
+        blank=True,
+        related_name="audit_logs",
+        on_delete=models.CASCADE,
+    )
+    session = models.ForeignKey(
+        LiveSession,
+        null=True,
+        blank=True,
+        related_name="audit_logs",
+        on_delete=models.CASCADE,
+    )
+    actor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="live_class_audit_logs",
+        on_delete=models.SET_NULL,
+    )
+    action = models.CharField(max_length=60)
+    details = models.JSONField(default=dict, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
 

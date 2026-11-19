@@ -3,7 +3,9 @@ import { motion, useReducedMotion, useScroll, useTransform } from "motion/react"
 import { Experience, Magnetic } from "./components/Experience";
 import { categories, faqs, instructors, shortCourseNames } from "./data";
 import { AuthPage } from "./components/AuthPage";
+import { CertificateVerifyPage } from "./components/CertificateVerifyPage";
 import { Icon } from "./components/SiteIcon";
+import { authApi, type AuthUser } from "./lib/auth";
 import { CartPage, CheckoutPage, CourseDetailPage } from "./components/CommercePages";
 import {
   commerceApi,
@@ -29,7 +31,8 @@ type Page =
   | { name: "register" }
   | { name: "forgot-password" }
   | { name: "verify-email" }
-  | { name: "reset-password" };
+  | { name: "reset-password" }
+  | { name: "verify-certificate"; identifier: string };
 
 function parsePath(): Page {
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
@@ -47,6 +50,7 @@ function parsePath(): Page {
   if (path === "/forgot-password") return { name: "forgot-password" };
   if (path === "/verify-email") return { name: "verify-email" };
   if (path === "/reset-password") return { name: "reset-password" };
+  if (path.startsWith("/verify-certificate/")) return { name: "verify-certificate", identifier: decodeURIComponent(path.split("/")[2] || "") };
   if (path.startsWith("/course/")) return { name: "course", slug: path.split("/")[2] };
   if (path.startsWith("/courses/")) return { name: "category", slug: path.split("/")[2] };
   return { name: "home" };
@@ -81,20 +85,33 @@ function Logo({ navigate }: { navigate: (to: string) => void }) {
   );
 }
 
+const ANNOUNCEMENTS = [
+  { text: "New pathways for ambitious learners worldwide.", cta: "Explore the catalogue", to: "/courses" },
+  { text: "Live cohort-based programmes starting this month.", cta: "View programmes", to: "/programmes" },
+  { text: "Upskill fast with hands-on industry short courses.", cta: "Browse short courses", to: "/short-courses" },
+];
+
 function Header({
   navigate,
   theme,
   toggleTheme,
   cartCount,
+  currentUser,
+  onLogout,
 }: {
   navigate: (to: string) => void;
   theme: string;
   toggleTheme: () => void;
   cartCount: number;
+  currentUser: AuthUser | null;
+  onLogout: () => void;
 }) {
   const [scrolled, setScrolled] = useState(false);
   const [open, setOpen] = useState(false);
   const [mega, setMega] = useState(false);
+  const [profileMenu, setProfileMenu] = useState(false);
+  const [announcementIdx, setAnnouncementIdx] = useState(0);
+  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
   useEffect(() => {
     const onScroll = () => setScrolled(window.scrollY > 8);
     onScroll();
@@ -104,14 +121,54 @@ function Header({
   const go = (to: string) => {
     setOpen(false);
     setMega(false);
+    setProfileMenu(false);
     navigate(to);
   };
+  const currentAnnouncement = ANNOUNCEMENTS[announcementIdx];
+  const userInitials =
+    (currentUser?.full_name || currentUser?.email || "U")
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 2)
+      .map((p) => p[0]?.toUpperCase() || "")
+      .join("") || "U";
   return (
     <>
-      <div className={`announcement ${scrolled ? "is-hidden" : ""}`}>
-        <span>New pathways for ambitious learners worldwide.</span>
-        <button onClick={() => go("/courses")}>
-          Explore the catalogue <Icon name="arrow" size={15} />
+      <div className={`announcement ${scrolled || announcementDismissed ? "is-hidden" : ""}`}>
+        <div className="announcement-track">
+          <button
+            type="button"
+            className="announcement-arrow"
+            onClick={() => setAnnouncementIdx((i) => (i - 1 + ANNOUNCEMENTS.length) % ANNOUNCEMENTS.length)}
+            aria-label="Previous announcement"
+          >
+            ‹
+          </button>
+          <span>{currentAnnouncement.text}</span>
+          <button type="button" className="announcement-cta" onClick={() => go(currentAnnouncement.to)}>
+            {currentAnnouncement.cta} <Icon name="arrow" size={14} />
+          </button>
+          <div className="announcement-dots" aria-hidden="true">
+            {ANNOUNCEMENTS.map((item, idx) => (
+              <span key={item.to} className={`announcement-dot ${idx === announcementIdx ? "is-active" : ""}`} />
+            ))}
+          </div>
+          <button
+            type="button"
+            className="announcement-arrow"
+            onClick={() => setAnnouncementIdx((i) => (i + 1) % ANNOUNCEMENTS.length)}
+            aria-label="Next announcement"
+          >
+            ›
+          </button>
+        </div>
+        <button
+          type="button"
+          className="announcement-close"
+          onClick={() => setAnnouncementDismissed(true)}
+          aria-label="Dismiss announcement"
+        >
+          ×
         </button>
       </div>
       <header className={`site-header ${scrolled ? "is-scrolled" : ""}`}>
@@ -158,16 +215,66 @@ function Header({
             >
               <Icon name={theme === "dark" ? "sun" : "moon"} />
             </button>
-            <button className="login-link" onClick={() => go("/login")}>
-              Log in
-            </button>
             <button className="icon-button cart-link" onClick={() => go("/cart")} aria-label={`Cart, ${cartCount} items`}>
-              <Icon name="cart" size={19} />
+              <Icon name="cart" size={18} />
               <span className="cart-count" aria-hidden="true">{cartCount}</span>
             </button>
-            <button className="button compact" onClick={() => go("/register")}>
-              Get started
-            </button>
+            {currentUser ? (
+              <div style={{ position: "relative" }}>
+                <button
+                  type="button"
+                  className="avatar-trigger"
+                  onClick={() => setProfileMenu((v) => !v)}
+                  aria-label="Open account menu"
+                  aria-expanded={profileMenu}
+                >
+                  {currentUser.avatar_url ? (
+                    <img src={currentUser.avatar_url} alt={currentUser.full_name || "Profile"} />
+                  ) : (
+                    userInitials
+                  )}
+                </button>
+                {profileMenu && (
+                  <div className="profile-dropdown">
+                    <div className="profile-dropdown-meta">
+                      <p style={{ margin: 0, fontSize: 12, fontWeight: 700 }}>{currentUser.full_name}</p>
+                      <p style={{ margin: 0, fontSize: 11, opacity: 0.65 }}>{currentUser.email}</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="profile-dropdown-item"
+                      onClick={() => {
+                        setProfileMenu(false);
+                        window.location.assign(
+                          currentUser.role === "super_admin" ? "/dashboard/admin" : "/dashboard/student"
+                        );
+                      }}
+                    >
+                      Go to Dashboard
+                    </button>
+                    <button
+                      type="button"
+                      className="profile-dropdown-item is-danger"
+                      onClick={() => {
+                        setProfileMenu(false);
+                        onLogout();
+                      }}
+                    >
+                      Sign out
+                    </button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <button className="login-link" onClick={() => go("/login")}>
+                  Log in
+                </button>
+                <button className="button compact" onClick={() => go("/register")}>
+                  Get started
+                </button>
+              </>
+            )}
             <button
               className="icon-button menu-button"
               onClick={() => setOpen(!open)}
@@ -1228,6 +1335,29 @@ export default function App() {
   });
   const [catalogReload, setCatalogReload] = useState(0);
   const [cartSlugs, setCartSlugs] = useState<string[]>(readCart);
+  const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    authApi
+      .me()
+      .then((user) => {
+        if (active) setCurrentUser(user);
+      })
+      .catch(() => {
+        if (active) setCurrentUser(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [page.name]);
+
+  const handleLogout = () => {
+    void authApi.logout().catch(() => {}).finally(() => {
+      setCurrentUser(null);
+      navigate("/");
+    });
+  };
   useEffect(() => {
     let active = true;
     setCatalog({ courses: [], loading: true, error: "" });
@@ -1313,12 +1443,21 @@ export default function App() {
   else if (page.name === "checkout")
     content = <CheckoutPage courses={catalog.courses} cartSlugs={cartSlugs} clearCart={clearCart} navigate={navigate} />;
   else if (page.name === "programmes") content = <Programmes navigate={navigate} />;
+  else if (page.name === "verify-certificate")
+    content = <CertificateVerifyPage identifier={page.identifier} navigate={navigate} />;
   else if (page.name === "about" || page.name === "resources")
     content = <ContentPage kind={page.name} navigate={navigate} />;
   else content = <Contact />;
   return (
     <Experience>
-      <Header navigate={navigate} theme={theme} toggleTheme={toggleTheme} cartCount={cartCount} />
+      <Header
+        navigate={navigate}
+        theme={theme}
+        toggleTheme={toggleTheme}
+        cartCount={cartCount}
+        currentUser={currentUser}
+        onLogout={handleLogout}
+      />
       {content}
       <Footer navigate={navigate} />
     </Experience>

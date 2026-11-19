@@ -20,8 +20,11 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from . import mux, payments, s3
+from . import achievements, certificates, mux, payments, s3
 from .models import (
+    AchievementDefinition,
+    Certificate,
+    CertificateAuditLog,
     Course,
     CourseLesson,
     CourseModule,
@@ -34,7 +37,9 @@ from .models import (
     OrderItem,
     Payment,
     Refund,
+    StudentAchievement,
     StudentDailyActivity,
+    StudentNotification,
     VideoAuditLog,
     WebhookEvent,
 )
@@ -2547,7 +2552,7 @@ def lesson_progress_view(request, enrollment_id, lesson_id):
         progress.save()
 
         if watch_delta > 0 or newly_completed:
-            today_date = timezone.localdate()
+            today_date = achievements.student_local_date(request.user)
             daily_act, _ = StudentDailyActivity.objects.select_for_update().get_or_create(
                 student=request.user,
                 date=today_date,
@@ -2557,6 +2562,9 @@ def lesson_progress_view(request, enrollment_id, lesson_id):
             if newly_completed:
                 daily_act.lessons_completed += 1
             daily_act.save()
+
+    newly_earned_achievements = achievements.evaluate_student_achievements(request.user)
+    cert = certificates.issue_certificate_for_enrollment(enrollment)
 
     total_lessons = CourseLesson.objects.filter(
         module__course=enrollment.course, published=True
@@ -2587,12 +2595,22 @@ def lesson_progress_view(request, enrollment_id, lesson_id):
                 "total_lessons_count": total_lessons,
                 "total_watch_time_seconds": total_course_watch_time,
             },
+            "newly_earned_achievements": newly_earned_achievements,
+            "certificate": (
+                {
+                    "id": str(cert.pk),
+                    "certificate_number": cert.certificate_number,
+                    "status": cert.status,
+                }
+                if cert
+                else None
+            ),
         }
     )
 
 
 def sync_and_calculate_student_activity(student):
-    today = timezone.localdate()
+    today = achievements.student_local_date(student)
 
     existing_activities = list(StudentDailyActivity.objects.filter(student=student))
     if not existing_activities:
@@ -2601,7 +2619,7 @@ def sync_and_calculate_student_activity(student):
         for p in progress_items:
             p_date = p.last_watched_at or p.completed_at or p.created_at
             if p_date:
-                d = timezone.localdate(p_date) if timezone.is_aware(p_date) else p_date.date()
+                d = achievements.student_local_date(student, p_date)
                 if d not in aggregated_by_date:
                     aggregated_by_date[d] = {"watch": 0, "completed": 0}
                 aggregated_by_date[d]["watch"] += p.total_watch_time or 0
@@ -2807,7 +2825,7 @@ def sync_and_calculate_student_activity(student):
         target_lessons = next_milestone["min_lessons"]
         lessons_to_next = max(1, target_lessons - completed_lessons)
 
-    daily_goal_minutes = 30
+    daily_goal_minutes = getattr(student, "daily_goal_minutes", 30) or 30
     goal_progress_pct = min(100, round((today_minutes / daily_goal_minutes) * 100))
 
     return {
@@ -3137,4 +3155,448 @@ def student_s3_document_access(request, enrollment_id, document_id):
     response["Cache-Control"] = "no-store, private"
     response["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+# ---------------------------------------------------------------------------
+# Achievements & Notifications (Student + Admin)
+# ---------------------------------------------------------------------------
+
+
+@require_GET
+@authenticated_student
+def student_achievements_list(request):
+    payload = achievements.get_student_achievements_payload(request.user)
+    return JsonResponse(payload)
+
+
+@require_GET
+@authenticated_student
+def student_notifications_list(request):
+    items = list(StudentNotification.objects.filter(student=request.user)[:30])
+    unread_count = StudentNotification.objects.filter(student=request.user, is_read=False).count()
+    return JsonResponse(
+        {
+            "unread_count": unread_count,
+            "notifications": [
+                {
+                    "id": n.pk,
+                    "kind": n.kind,
+                    "title": n.title,
+                    "message": n.message,
+                    "icon": n.icon,
+                    "metadata": n.metadata,
+                    "is_read": n.is_read,
+                    "created_at": n.created_at.isoformat(),
+                }
+                for n in items
+            ],
+        }
+    )
+
+
+@require_POST
+@authenticated_student
+def student_notifications_mark_read(request):
+    data = json_body(request) or {}
+    notif_id = data.get("notification_id")
+    if notif_id:
+        StudentNotification.objects.filter(student=request.user, pk=notif_id).update(is_read=True)
+    else:
+        StudentNotification.objects.filter(student=request.user, is_read=False).update(is_read=True)
+    unread_count = StudentNotification.objects.filter(student=request.user, is_read=False).count()
+    return JsonResponse({"unread_count": unread_count})
+
+
+def _admin_achievement_data(defn: AchievementDefinition) -> dict:
+    awarded_count = StudentAchievement.objects.filter(achievement=defn, earned=True).count()
+    return {
+        "id": defn.pk,
+        "slug": defn.slug,
+        "title": defn.title,
+        "description": defn.description,
+        "category": defn.category,
+        "criteria_type": defn.criteria_type,
+        "threshold": defn.threshold,
+        "points": defn.points,
+        "rarity": defn.rarity,
+        "icon_name": defn.icon_name,
+        "is_active": defn.is_active,
+        "display_order": defn.display_order,
+        "awarded_count": awarded_count,
+        "created_at": defn.created_at.isoformat(),
+    }
+
+
+@require_http_methods(["GET", "POST"])
+@super_admin
+def admin_achievement_list(request):
+    if request.method == "GET":
+        defs = list(AchievementDefinition.objects.all().order_by("display_order", "id"))
+        total_awards = StudentAchievement.objects.filter(earned=True).count()
+        return JsonResponse(
+            {
+                "results": [_admin_achievement_data(d) for d in defs],
+                "summary": {
+                    "total_definitions": len(defs),
+                    "active_definitions": sum(1 for d in defs if d.is_active),
+                    "total_awarded": total_awards,
+                },
+            }
+        )
+
+    data = json_body(request)
+    if data is None:
+        return error("Invalid achievement payload.")
+
+    title = str(data.get("title") or "").strip()
+    description = str(data.get("description") or "").strip()
+    slug_raw = str(data.get("slug") or title).strip().lower()
+    slug = re.sub(r"[^a-z0-9-]+", "-", slug_raw).strip("-")[:100]
+    category = str(data.get("category") or AchievementDefinition.Category.MILESTONE)
+    criteria_type = str(data.get("criteria_type") or AchievementDefinition.CriteriaType.LESSONS_COMPLETED)
+    rarity = str(data.get("rarity") or AchievementDefinition.Rarity.COMMON)
+    icon_name = str(data.get("icon_name") or "award")[:40]
+    is_active = bool(data.get("is_active", True))
+
+    if not title or not description or not slug:
+        return error("Title, slug, and description are required.")
+    if category not in AchievementDefinition.Category.values:
+        return error("Invalid achievement category.")
+    if criteria_type not in AchievementDefinition.CriteriaType.values:
+        return error("Invalid achievement criteria type.")
+    if rarity not in AchievementDefinition.Rarity.values:
+        return error("Invalid achievement rarity.")
+
+    try:
+        threshold = max(1, int(data.get("threshold") or 1))
+        points = max(10, int(data.get("points") or 100))
+        display_order = max(0, int(data.get("display_order") or 0))
+    except (TypeError, ValueError):
+        return error("Threshold, points, and display order must be valid integers.")
+
+    if AchievementDefinition.objects.filter(slug=slug).exists():
+        return error("An achievement with this slug already exists.", 409)
+
+    defn = AchievementDefinition.objects.create(
+        slug=slug,
+        title=title[:120],
+        description=description,
+        category=category,
+        criteria_type=criteria_type,
+        threshold=threshold,
+        points=points,
+        rarity=rarity,
+        icon_name=icon_name,
+        is_active=is_active,
+        display_order=display_order,
+    )
+    return JsonResponse({"achievement": _admin_achievement_data(defn)}, status=201)
+
+
+@require_http_methods(["PATCH", "DELETE"])
+@super_admin
+def admin_achievement_detail(request, achievement_id):
+    defn = AchievementDefinition.objects.filter(pk=achievement_id).first()
+    if defn is None:
+        return error("Achievement definition not found.", 404)
+
+    if request.method == "DELETE":
+        defn.delete()
+        return JsonResponse({"detail": "Achievement deleted."})
+
+    data = json_body(request)
+    if data is None:
+        return error("Invalid achievement update payload.")
+
+    if "title" in data:
+        title = str(data.get("title") or "").strip()
+        if not title:
+            return error("Title cannot be empty.")
+        defn.title = title[:120]
+    if "description" in data:
+        desc = str(data.get("description") or "").strip()
+        if not desc:
+            return error("Description cannot be empty.")
+        defn.description = desc
+    if "category" in data:
+        if data["category"] not in AchievementDefinition.Category.values:
+            return error("Invalid achievement category.")
+        defn.category = data["category"]
+    if "criteria_type" in data:
+        if data["criteria_type"] not in AchievementDefinition.CriteriaType.values:
+            return error("Invalid achievement criteria type.")
+        defn.criteria_type = data["criteria_type"]
+    if "rarity" in data:
+        if data["rarity"] not in AchievementDefinition.Rarity.values:
+            return error("Invalid achievement rarity.")
+        defn.rarity = data["rarity"]
+    if "threshold" in data:
+        try:
+            defn.threshold = max(1, int(data["threshold"]))
+        except (TypeError, ValueError):
+            return error("Threshold must be a positive integer.")
+    if "points" in data:
+        try:
+            defn.points = max(10, int(data["points"]))
+        except (TypeError, ValueError):
+            return error("Points must be a valid integer.")
+    if "is_active" in data:
+        defn.is_active = bool(data["is_active"])
+    if "icon_name" in data:
+        defn.icon_name = str(data["icon_name"] or "award")[:40]
+    if "display_order" in data:
+        try:
+            defn.display_order = max(0, int(data["display_order"]))
+        except (TypeError, ValueError):
+            return error("Display order must be a valid integer.")
+
+    defn.save()
+    return JsonResponse({"achievement": _admin_achievement_data(defn)})
+
+
+# ---------------------------------------------------------------------------
+# Automatic Certificates & Public Verification
+# ---------------------------------------------------------------------------
+
+
+def _certificate_data(cert: Certificate, *, include_student_email: bool = False) -> dict:
+    verify_url = f"{settings.PUBLIC_SITE_ORIGIN}/verify-certificate/{cert.verification_token}"
+    payload = {
+        "id": str(cert.pk),
+        "certificate_number": cert.certificate_number,
+        "verification_token": cert.verification_token,
+        "verification_url": verify_url,
+        "student_name": cert.student_name_snapshot,
+        "course_id": cert.course_id,
+        "course_slug": cert.course.slug,
+        "course_title": cert.course_title_snapshot,
+        "qualification": cert.qualification_snapshot,
+        "issuer_name": cert.issuer_name,
+        "status": cert.status,
+        "completion_date": cert.completion_date.isoformat(),
+        "issued_at": cert.issued_at.isoformat() if cert.issued_at else None,
+        "revoked_at": cert.revoked_at.isoformat() if cert.revoked_at else None,
+        "revocation_reason": cert.revocation_reason,
+        "generation_error": cert.generation_error if cert.status == Certificate.Status.FAILED else "",
+        "pdf_ready": cert.status == Certificate.Status.ISSUED and bool(cert.s3_key or cert.local_storage_path),
+    }
+    if include_student_email:
+        payload["student_email"] = cert.student.email
+    return payload
+
+
+@require_GET
+@authenticated_student
+def student_certificates_list(request):
+    # Ensure any eligible completed enrollments have their certificate issued idempotently
+    enrollments = (
+        Enrollment.objects.filter(student=request.user, active=True)
+        .select_related("course", "student")
+    )
+    for enr in enrollments:
+        certificates.issue_certificate_for_enrollment(enr)
+
+    certs = list(
+        Certificate.objects.filter(student=request.user)
+        .select_related("course", "student")
+        .order_by("-issued_at", "-created_at")
+    )
+    return JsonResponse(
+        {
+            "count": sum(1 for c in certs if c.status == Certificate.Status.ISSUED),
+            "results": [_certificate_data(c) for c in certs],
+        }
+    )
+
+
+@require_GET
+@authenticated_student
+def student_certificate_download(request, cert_id):
+    cert = Certificate.objects.select_related("course", "student").filter(pk=cert_id).first()
+    if cert is None:
+        return error("Certificate not found.", 404)
+    if cert.student_id != request.user.pk and request.user.role != User.Role.SUPER_ADMIN:
+        return error("You do not have permission to access this certificate.", 403)
+    if cert.status == Certificate.Status.REVOKED:
+        return error("This certificate has been revoked and cannot be downloaded.", 403)
+    if cert.status != Certificate.Status.ISSUED:
+        return error("Certificate PDF is not ready yet.", 409)
+
+    inline = request.GET.get("inline", "").lower() in ("1", "true")
+    filename = f"LearnIsphere-{cert.certificate_number}.pdf"
+    CertificateAuditLog.objects.create(
+        certificate=cert,
+        actor=request.user,
+        action="downloaded",
+        details={"inline": inline},
+    )
+
+    if cert.s3_key and s3.configured():
+        try:
+            access = s3.create_presigned_download_url(
+                s3_key=cert.s3_key,
+                filename=filename,
+                content_type="application/pdf",
+                inline=inline,
+                ttl_seconds=300,
+            )
+        except s3.S3StorageError as exc:
+            return error(str(exc), exc.status_code)
+        return JsonResponse({"mode": "s3", "url": access["url"], "filename": filename, "expires_at": access["expires_at"]})
+
+    if cert.local_storage_path and default_storage.exists(cert.local_storage_path):
+        disposition = "inline" if inline else "attachment"
+        response = FileResponse(default_storage.open(cert.local_storage_path, "rb"), content_type="application/pdf")
+        response["Content-Disposition"] = f'{disposition}; filename="{filename}"'
+        response["Cache-Control"] = "no-store, private"
+        response["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    return error("Certificate PDF file could not be located. Try regenerating it.", 404)
+
+
+@require_POST
+@authenticated_student
+def student_certificate_retry(request, cert_id):
+    cert = Certificate.objects.select_related("enrollment", "enrollment__course", "enrollment__student").filter(
+        pk=cert_id,
+        student=request.user,
+    ).first()
+    if cert is None:
+        return error("Certificate not found.", 404)
+    if cert.status == Certificate.Status.REVOKED:
+        return error("Revoked certificates cannot be regenerated.", 403)
+    updated = certificates.issue_certificate_for_enrollment(cert.enrollment, actor=request.user, force_retry=True)
+    if updated is None:
+        return error("Certificate eligibility requirements are not met.", 409)
+    return JsonResponse({"certificate": _certificate_data(updated)})
+
+
+@require_GET
+@rate_limited_api(limit=60, period=300)
+def public_verify_certificate(request, identifier):
+    ident = (identifier or "").strip()
+    if not ident or len(ident) > 80:
+        return JsonResponse({"status": "invalid", "detail": "Certificate not found."}, status=404)
+
+    cert = (
+        Certificate.objects.filter(Q(verification_token=ident) | Q(certificate_number__iexact=ident))
+        .select_related("course")
+        .first()
+    )
+    if cert is None or cert.status == Certificate.Status.PENDING or cert.status == Certificate.Status.FAILED:
+        return JsonResponse({"status": "invalid", "detail": "No valid certificate matches this identifier."}, status=404)
+
+    CertificateAuditLog.objects.create(
+        certificate=cert,
+        actor=request.user if request.user.is_authenticated else None,
+        action="verified",
+        details={"status": cert.status},
+    )
+
+    if cert.status == Certificate.Status.REVOKED:
+        return JsonResponse(
+            {
+                "status": "revoked",
+                "certificate_number": cert.certificate_number,
+                "student_name": cert.student_name_snapshot,
+                "course_title": cert.course_title_snapshot,
+                "qualification": cert.qualification_snapshot,
+                "issue_date": cert.issued_at.isoformat() if cert.issued_at else None,
+                "completion_date": cert.completion_date.isoformat(),
+                "issuer_name": cert.issuer_name,
+                "revoked_at": cert.revoked_at.isoformat() if cert.revoked_at else None,
+                "revocation_reason": cert.revocation_reason,
+            }
+        )
+
+    return JsonResponse(
+        {
+            "status": "valid",
+            "certificate_number": cert.certificate_number,
+            "student_name": cert.student_name_snapshot,
+            "course_title": cert.course_title_snapshot,
+            "qualification": cert.qualification_snapshot,
+            "issue_date": cert.issued_at.isoformat() if cert.issued_at else None,
+            "completion_date": cert.completion_date.isoformat(),
+            "issuer_name": cert.issuer_name,
+        }
+    )
+
+
+@require_GET
+@super_admin
+def admin_certificate_list(request):
+    certs = list(
+        Certificate.objects.select_related("course", "student")
+        .order_by("-created_at")[:100]
+    )
+    return JsonResponse(
+        {
+            "results": [_certificate_data(c, include_student_email=True) for c in certs],
+            "summary": {
+                "total": Certificate.objects.count(),
+                "issued": Certificate.objects.filter(status=Certificate.Status.ISSUED).count(),
+                "revoked": Certificate.objects.filter(status=Certificate.Status.REVOKED).count(),
+                "failed": Certificate.objects.filter(status=Certificate.Status.FAILED).count(),
+            },
+        }
+    )
+
+
+@require_POST
+@super_admin
+def admin_certificate_revoke(request, cert_id):
+    cert = Certificate.objects.select_related("course", "student").filter(pk=cert_id).first()
+    if cert is None:
+        return error("Certificate not found.", 404)
+    data = json_body(request) or {}
+    reason = str(data.get("reason") or "Revoked by administrator.").strip()[:500]
+    cert.status = Certificate.Status.REVOKED
+    cert.revoked_at = timezone.now()
+    cert.revoked_by = request.user
+    cert.revocation_reason = reason
+    cert.save(update_fields=["status", "revoked_at", "revoked_by", "revocation_reason"])
+    CertificateAuditLog.objects.create(
+        certificate=cert,
+        actor=request.user,
+        action="revoked",
+        details={"reason": reason},
+    )
+    return JsonResponse({"certificate": _certificate_data(cert, include_student_email=True)})
+
+
+@require_POST
+@super_admin
+def admin_certificate_reinstate(request, cert_id):
+    cert = Certificate.objects.select_related("course", "student").filter(pk=cert_id).first()
+    if cert is None:
+        return error("Certificate not found.", 404)
+    if cert.status != Certificate.Status.REVOKED:
+        return error("Only revoked certificates can be reinstated.", 409)
+    cert.status = Certificate.Status.ISSUED
+    cert.revoked_at = None
+    cert.revoked_by = None
+    cert.revocation_reason = ""
+    cert.save(update_fields=["status", "revoked_at", "revoked_by", "revocation_reason"])
+    CertificateAuditLog.objects.create(
+        certificate=cert,
+        actor=request.user,
+        action="reinstated",
+        details={},
+    )
+    return JsonResponse({"certificate": _certificate_data(cert, include_student_email=True)})
+
+
+@require_POST
+@super_admin
+def admin_certificate_retry(request, cert_id):
+    cert = Certificate.objects.select_related("enrollment", "enrollment__course", "enrollment__student").filter(pk=cert_id).first()
+    if cert is None:
+        return error("Certificate not found.", 404)
+    updated = certificates.issue_certificate_for_enrollment(cert.enrollment, actor=request.user, force_retry=True)
+    if updated is None:
+        return error("Certificate eligibility requirements are not met.", 409)
+    return JsonResponse({"certificate": _certificate_data(updated, include_student_email=True)})
+
 

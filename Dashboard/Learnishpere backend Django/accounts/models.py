@@ -28,22 +28,62 @@ class UserManager(BaseUserManager):
         return self.create_user(email, password, **extra_fields)
 
 
+DEFAULT_NOTIFICATION_PREFERENCES = {
+    "course_announcements": True,
+    "learning_reminders": True,
+    "achievement_notifications": True,
+    "certificate_notifications": True,
+    "live_class_reminders": True,
+    "security_notifications": True,
+    "email_notifications": True,
+    "in_app_notifications": True,
+}
+
+
+def default_notification_preferences():
+    return dict(DEFAULT_NOTIFICATION_PREFERENCES)
+
+
 class User(AbstractUser):
     class Role(models.TextChoices):
         STUDENT = "student", "Student"
+        INSTRUCTOR = "instructor", "Instructor"
         SUPER_ADMIN = "super_admin", "Super Admin"
 
     username = None
     email = models.EmailField(unique=True)
+    pending_email = models.EmailField(blank=True, default="")
     full_name = models.CharField(max_length=200)
     role = models.CharField(max_length=20, choices=Role.choices, default=Role.STUDENT)
     is_email_verified = models.BooleanField(default=False)
     terms_accepted_at = models.DateTimeField(null=True, blank=True)
     google_sub = models.CharField(max_length=255, unique=True, null=True, blank=True)
 
+    # Profile & Learning Preferences
+    phone = models.CharField(max_length=32, blank=True, default="")
+    country = models.CharField(max_length=100, blank=True, default="")
+    timezone = models.CharField(max_length=64, default="UTC")
+    preferred_language = models.CharField(max_length=32, default="English")
+    bio = models.TextField(blank=True, default="")
+    avatar_storage_path = models.CharField(max_length=255, blank=True, default="")
+    daily_goal_minutes = models.PositiveSmallIntegerField(default=30)
+    weekly_goal_hours = models.PositiveSmallIntegerField(default=5)
+    notification_preferences = models.JSONField(default=default_notification_preferences, blank=True)
+    session_version = models.PositiveIntegerField(default=1)
+
     USERNAME_FIELD = "email"
     REQUIRED_FIELDS = []
     objects = UserManager()
+
+    def get_notification_preferences(self):
+        prefs = dict(DEFAULT_NOTIFICATION_PREFERENCES)
+        if isinstance(self.notification_preferences, dict):
+            for key in DEFAULT_NOTIFICATION_PREFERENCES:
+                if key in self.notification_preferences and isinstance(self.notification_preferences[key], bool):
+                    prefs[key] = self.notification_preferences[key]
+        # Security & account notifications are mandatory
+        prefs["security_notifications"] = True
+        return prefs
 
     def __str__(self):
         return self.email

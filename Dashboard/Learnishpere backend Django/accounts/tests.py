@@ -226,3 +226,98 @@ class AuthenticationTests(TestCase):
             HTTP_X_CSRFTOKEN=token,
         )
         self.assertEqual(response.status_code, 201)
+
+    def test_profile_preferences_avatar_and_session_security(self):
+        import json
+        from django.core.files.uploadedfile import SimpleUploadedFile
+
+        user = User.objects.create_user(
+            email="profile.student@example.com",
+            full_name="Profile Student",
+            password="Secure-Learning-Password-938!",
+            is_email_verified=True,
+        )
+        other = User.objects.create_user(
+            email="other.student@example.com",
+            full_name="Other Student",
+            password="Secure-Learning-Password-938!",
+            is_email_verified=True,
+        )
+        # Unauthenticated rejected
+        self.assertEqual(self.client.get("/api/auth/me/").status_code, 401)
+
+        client_a = Client()
+        client_a.force_login(user)
+        client_b = Client()
+        client_b.force_login(user)
+        other_client = Client()
+        other_client.force_login(other)
+
+        # Update permitted profile + notification preferences; attempt role escalation
+        res = client_a.patch(
+            "/api/auth/me/",
+            data=json.dumps(
+                {
+                    "full_name": "Updated Student",
+                    "phone": "+91 9876543210",
+                    "country": "India",
+                    "timezone": "Asia/Kolkata",
+                    "preferred_language": "English",
+                    "daily_goal_minutes": 45,
+                    "weekly_goal_hours": 8,
+                    "role": "super_admin",
+                    "is_staff": True,
+                    "notification_preferences": {
+                        "achievement_notifications": False,
+                        "security_notifications": False,
+                    },
+                }
+            ),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200)
+        user.refresh_from_db()
+        self.assertEqual(user.full_name, "Updated Student")
+        self.assertEqual(user.timezone, "Asia/Kolkata")
+        self.assertEqual(user.daily_goal_minutes, 45)
+        self.assertEqual(user.role, User.Role.STUDENT)
+        self.assertFalse(user.is_staff)
+        # Security notifications cannot be turned off
+        self.assertTrue(user.get_notification_preferences()["security_notifications"])
+        self.assertFalse(user.get_notification_preferences()["achievement_notifications"])
+
+        # Invalid avatar rejected
+        bad_file = SimpleUploadedFile("script.txt", b"not-an-image", content_type="text/plain")
+        self.assertEqual(client_a.post("/api/auth/me/avatar/", {"avatar": bad_file}).status_code, 400)
+
+        # Valid PNG avatar accepted & cross-student access blocked
+        png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        good_file = SimpleUploadedFile("avatar.png", png_bytes, content_type="image/png")
+        up = client_a.post("/api/auth/me/avatar/", {"avatar": good_file})
+        self.assertEqual(up.status_code, 200)
+        avatar_url = up.json()["user"]["avatar_url"]
+        self.assertTrue(avatar_url.startswith("/api/auth/avatar/"))
+        self.assertEqual(client_a.get(avatar_url).status_code, 200)
+        self.assertEqual(other_client.get(avatar_url).status_code, 404)
+
+        # Wrong current password rejected
+        wrong_pw = client_a.post(
+            "/api/auth/change-password/",
+            data=json.dumps({"current_password": "WrongPassword123!", "new_password": "New-Secure-Password-999!"}),
+            content_type="application/json",
+        )
+        self.assertEqual(wrong_pw.status_code, 403)
+
+        # Initialize client_b session version before password change
+        self.assertEqual(client_b.get("/api/auth/me/").status_code, 200)
+
+        # Valid password change succeeds and invalidates client_b
+        ok_pw = client_a.post(
+            "/api/auth/change-password/",
+            data=json.dumps({"current_password": "Secure-Learning-Password-938!", "new_password": "New-Secure-Password-999!"}),
+            content_type="application/json",
+        )
+        self.assertEqual(ok_pw.status_code, 200)
+        self.assertEqual(client_a.get("/api/auth/me/").status_code, 200)
+        self.assertEqual(client_b.get("/api/auth/me/").status_code, 401)
+

@@ -1,6 +1,6 @@
 from django.urls import path
 
-from . import views
+from . import admin_analytics_views, live_views, views
 
 urlpatterns = [
     path("admin/uploads/", views.admin_upload, name="admin-course-upload"),
@@ -20,6 +20,13 @@ urlpatterns = [
     path("orders/<uuid:order_id>/cancel/", views.cancel_order, name="order-cancel"),
     path("enrollments/my-courses/", views.my_courses, name="my-courses"),
     path("enrollments/activity-analytics/", views.student_activity_analytics, name="student-activity-analytics"),
+    path("enrollments/achievements/", views.student_achievements_list, name="student-achievements-list"),
+    path("enrollments/notifications/", views.student_notifications_list, name="student-notifications-list"),
+    path("enrollments/notifications/read/", views.student_notifications_mark_read, name="student-notifications-mark-read"),
+    path("enrollments/certificates/", views.student_certificates_list, name="student-certificates-list"),
+    path("enrollments/certificates/<uuid:cert_id>/download/", views.student_certificate_download, name="student-certificate-download"),
+    path("enrollments/certificates/<uuid:cert_id>/retry/", views.student_certificate_retry, name="student-certificate-retry"),
+    path("certificates/verify/<str:identifier>/", views.public_verify_certificate, name="public-verify-certificate"),
     path("enrollments/my-courses/<int:enrollment_id>/lessons/<int:lesson_id>/", views.enrolled_lesson, name="enrolled-lesson"),
     path("enrollments/my-courses/<int:enrollment_id>/lessons/<int:lesson_id>/playback-token/", views.lesson_playback_token, name="lesson-playback-token"),
     path("enrollments/my-courses/<int:enrollment_id>/lessons/<int:lesson_id>/progress/", views.lesson_progress_view, name="lesson-progress"),
@@ -43,4 +50,41 @@ urlpatterns = [
     path("admin/orders/", views.admin_order_list, name="admin-order-list"),
     path("admin/orders/<uuid:order_id>/refunds/", views.admin_refund, name="admin-order-refund"),
     path("admin/enrollments/", views.admin_enrollment_list, name="admin-enrollment-list"),
+    path("admin/achievements/", views.admin_achievement_list, name="admin-achievement-list"),
+    path("admin/achievements/<int:achievement_id>/", views.admin_achievement_detail, name="admin-achievement-detail"),
+    path("admin/certificates/", views.admin_certificate_list, name="admin-certificate-list"),
+    path("admin/certificates/<uuid:cert_id>/revoke/", views.admin_certificate_revoke, name="admin-certificate-revoke"),
+    path("admin/certificates/<uuid:cert_id>/reinstate/", views.admin_certificate_reinstate, name="admin-certificate-reinstate"),
+    path("admin/certificates/<uuid:cert_id>/retry/", views.admin_certificate_retry, name="admin-certificate-retry"),
+
+    # Admin Overview, Analytics & Students
+    path("admin/overview/", admin_analytics_views.admin_overview, name="admin-overview"),
+    path("admin/analytics/", admin_analytics_views.admin_analytics, name="admin-analytics"),
+    path("admin/students/", admin_analytics_views.admin_students_list, name="admin-students-list"),
+    path("admin/students/<int:student_id>/", admin_analytics_views.admin_student_detail, name="admin-student-detail"),
+
+    # Live Classes (Admin, Instructor, Student, Webhook)
+    path("live-classes/admin/options/", live_views.admin_live_options, name="live-admin-options"),
+    path("live-classes/admin/analytics/", live_views.admin_live_analytics, name="live-admin-analytics"),
+    path("live-classes/admin/", live_views.admin_live_class_list, name="live-admin-list"),
+    path("live-classes/admin/<int:session_id>/", live_views.admin_live_class_detail, name="live-admin-detail"),
+    path("live-classes/admin/<int:session_id>/cancel/", live_views.admin_live_session_cancel, name="live-admin-cancel"),
+    path("live-classes/admin/<int:session_id>/reschedule/", live_views.admin_live_session_reschedule, name="live-admin-reschedule"),
+    path("live-classes/sessions/<int:session_id>/start/", live_views.admin_live_session_start, name="live-session-start"),
+    path("live-classes/sessions/<int:session_id>/end/", live_views.admin_live_session_end, name="live-session-end"),
+    path("live-classes/sessions/<int:session_id>/attendance/", live_views.admin_live_session_attendance, name="live-session-attendance"),
+    path("live-classes/sessions/<int:session_id>/recording/", live_views.admin_live_session_recording, name="live-session-recording"),
+    path("live-classes/student/", live_views.student_live_classes, {"scope": "all"}, name="live-student-all"),
+    path("live-classes/student/upcoming/", live_views.student_live_classes, {"scope": "upcoming"}, name="live-student-upcoming"),
+    path("live-classes/student/live-now/", live_views.student_live_classes, {"scope": "live_now"}, name="live-student-live-now"),
+    path("live-classes/student/past/", live_views.student_live_classes, {"scope": "past"}, name="live-student-past"),
+    path("live-classes/student/recordings/", live_views.student_live_classes, {"scope": "recordings"}, name="live-student-recordings"),
+    path("live-classes/student/attendance/", live_views.student_live_classes, {"scope": "attendance"}, name="live-student-attendance"),
+    path("live-classes/sessions/<int:session_id>/details/", live_views.student_live_session_details, name="live-session-details"),
+    path("live-classes/sessions/<int:session_id>/join/", live_views.student_live_session_join, name="live-session-join"),
+    path("live-classes/sessions/<int:session_id>/leave/", live_views.student_live_session_leave, name="live-session-leave"),
+    path("live-classes/sessions/<int:session_id>/reminders/", live_views.student_live_session_reminders, name="live-session-reminders"),
+    path("live-classes/sessions/<int:session_id>/calendar.ics", live_views.student_live_session_calendar_ics, name="live-session-calendar-ics"),
+    path("live-classes/sessions/<int:session_id>/recording-playback/", live_views.student_live_recording_playback, name="live-session-recording-playback"),
+    path("live-classes/webhooks/livekit/", live_views.livekit_webhook, name="livekit-webhook"),
 ]
