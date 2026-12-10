@@ -4,7 +4,7 @@ import { dashboardLocation, getCurrentUser, loginLocation, roleDashboardTarget }
 
 export default async function AdminDashboardPage() {
   const user = await getCurrentUser();
-  if (!user) redirect(loginLocation("/dashboard/admin"));
+  if (!user) redirect(await loginLocation("/dashboard/admin"));
   if (user.role !== "super_admin") redirect(dashboardLocation(roleDashboardTarget(user.role)));
   return <Dashboard role="admin" />;
 }

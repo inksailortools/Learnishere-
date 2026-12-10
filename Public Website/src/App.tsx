@@ -1,4 +1,4 @@
-import { FormEvent, lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion, useScroll, useTransform } from "motion/react";
 import { Experience, Magnetic } from "./components/Experience";
 import { categories, faqs, instructors, shortCourseNames } from "./data";
@@ -10,6 +10,30 @@ import { authApi, type AuthUser } from "./lib/auth";
 import { CartPage, CheckoutPage, CourseDetailPage } from "./components/CommercePages";
 import { BundleCheckoutPage, BundleDetailPage, BundlesCataloguePage, HomeBundlesSection } from "./components/BundlePages";
 import { SocialProofSection } from "./components/SocialProofSection";
+// import { CourseShowcaseSection } from "./components/CourseShowcaseSection";
+import { MesaSneakPeekSection } from "./components/MesaSneakPeekSection";
+import { CubertoCoursesSection } from "./components/CubertoCoursesSection";
+import { ShortCoursesHero } from "./components/EditorialHeroes";
+import { DesktopMegaMenu, MobileNavDrawer } from "./components/NavigationMenus";
+import { CategoryEditorialHero } from "./components/CategoryDiscovery";
+import { CareerProgrammesPage } from "./components/CareerProgrammesPage";
+import { AboutPage } from "./components/AboutPage";
+import { ContactPage } from "./components/ContactPage";
+import { SignatureRibbonMark } from "./components/AboutMotion";
+import { CourseCard as RefinedCourseCard } from "./components/CourseCard";
+import { ResourceArticleDetailPage, ResourcesListingPage } from "./components/ResourcesPages";
+import {
+  HomeFacultyShowcase,
+  HomeLearningNavigatorModal,
+  HomeSplitFaq,
+  HomeStandardSection,
+  HomeToolkitExplorer,
+} from "./components/HomeEditorialSections";
+import {
+  MesaFeaturedCourses,
+  MesaHero,
+  MesaTimelineAndDates,
+} from "./components/MesaHomeSections";
 import {
   commerceApi,
   formatCoursePrice,
@@ -17,7 +41,6 @@ import {
   type CommerceCourse,
 } from "./lib/commerce";
 
-const LearningUniverse = lazy(() => import("./components/LearningUniverse"));
 type Page =
   | { name: "home" }
   | { name: "courses" }
@@ -32,6 +55,7 @@ type Page =
   | { name: "programmes" }
   | { name: "about" }
   | { name: "resources" }
+  | { name: "resource-detail"; slug: string }
   | { name: "contact" }
   | { name: "login" }
   | { name: "register" }
@@ -52,6 +76,7 @@ function parsePath(): Page {
   if (path === "/programmes") return { name: "programmes" };
   if (path === "/about") return { name: "about" };
   if (path === "/resources") return { name: "resources" };
+  if (path.startsWith("/resources/")) return { name: "resource-detail", slug: decodeURIComponent(path.split("/")[2] || "") };
   if (path === "/contact") return { name: "contact" };
   if (path === "/login") return { name: "login" };
   if (path === "/register") return { name: "register" };
@@ -89,10 +114,15 @@ function useRouter() {
 
 function Logo({ navigate }: { navigate: (to: string) => void }) {
   return (
-    <button className="logo" onClick={() => navigate("/")} aria-label="LearnIsphere home">
+    <button
+      className="logo"
+      onClick={() => navigate("/")}
+      aria-label="Learnisphere home"
+      style={{ color: "#ffffff" }}
+    >
       <img className="brand-logo-image" src="/learnisphere-logo.png" alt="" aria-hidden="true" />
-      <span>
-        Learn<span>Isphere</span>
+      <span style={{ color: "#ffffff", fontWeight: 700, letterSpacing: "-0.02em" }}>
+        Learnisphere
       </span>
     </button>
   );
@@ -113,6 +143,7 @@ function Header({
   onLogout,
   courses,
   liveCategories,
+  announcementsList,
 }: {
   navigate: (to: string) => void;
   theme: string;
@@ -122,6 +153,7 @@ function Header({
   onLogout: () => void;
   courses: CommerceCourse[];
   liveCategories: PublicCategory[];
+  announcementsList: { text: string; cta: string; to: string }[];
 }) {
   const [scrolled, setScrolled] = useState(false);
   const [open, setOpen] = useState(false);
@@ -142,7 +174,8 @@ function Header({
     setProfileMenu(false);
     navigate(to);
   };
-  const currentAnnouncement = ANNOUNCEMENTS[announcementIdx];
+  const activeAnnouncements = announcementsList.length > 0 ? announcementsList : ANNOUNCEMENTS;
+  const currentAnnouncement = activeAnnouncements[announcementIdx % activeAnnouncements.length] || activeAnnouncements[0];
   const userInitials =
     (currentUser?.full_name || currentUser?.email || "U")
       .split(/\s+/)
@@ -154,166 +187,161 @@ function Header({
   const megaCategories = useMemo(
     () =>
       (liveCategories.length > 0
-        ? liveCategories.map((c) => ({ name: c.name, slug: c.slug }))
-        : categories.map((c) => ({ name: c.name, slug: c.slug }))
-      ).slice(0, 8),
-    [liveCategories],
+        ? liveCategories.map((c) => ({
+            name: c.name,
+            slug: c.slug,
+            short: c.description,
+            count:
+              typeof c.courses_count === "number"
+                ? c.courses_count
+                : courses.filter(
+                    (course) => course.category.toLowerCase() === c.name.toLowerCase(),
+                  ).length,
+          }))
+        : categories.map((c) => ({
+            name: c.name,
+            slug: c.slug,
+            short: c.short,
+            count: courses.filter(
+              (course) => course.category.toLowerCase() === c.name.toLowerCase(),
+            ).length,
+          }))
+      ).slice(0, 10),
+    [liveCategories, courses],
   );
-  const selectedMegaCat =
-    megaCategories.find((c) => c.slug === activeMegaCat) || megaCategories[0] || null;
-  const megaCourses = useMemo(() => {
-    if (!selectedMegaCat) return courses.slice(0, 4);
-    const filtered = courses.filter(
-      (c) => c.category.toLowerCase() === selectedMegaCat.name.toLowerCase(),
-    );
-    return (filtered.length > 0 ? filtered : courses).slice(0, 4);
-  }, [courses, selectedMegaCat]);
+
+  const [openMenu, setOpenMenu] = useState<"courses" | "programmes" | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const openedAtRef = useRef<number>(0);
+
+  const keepMenuOpen = () => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+  };
+
+  const scheduleMenuClose = () => {
+    keepMenuOpen();
+    closeTimerRef.current = window.setTimeout(() => {
+      setOpenMenu(null);
+      closeTimerRef.current = null;
+    }, 150);
+  };
+
+  const openMenuNow = (menu: "courses" | "programmes") => {
+    keepMenuOpen();
+    setOpen(false);
+    setProfileMenu(false);
+    setOpenMenu((prev) => {
+      if (prev !== menu) openedAtRef.current = Date.now();
+      return menu;
+    });
+  };
+
+  const toggleMenuByClick = (menu: "courses" | "programmes") => {
+    keepMenuOpen();
+    setOpen(false);
+    setProfileMenu(false);
+    setOpenMenu((prev) => {
+      if (prev === menu) {
+        return Date.now() - openedAtRef.current < 320 ? menu : null;
+      }
+      openedAtRef.current = Date.now();
+      return menu;
+    });
+  };
+
+  const closeAllMenus = () => {
+    keepMenuOpen();
+    setOpenMenu(null);
+    setOpen(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    };
+  }, []);
 
   return (
     <>
-      <div className={`announcement ${scrolled || announcementDismissed ? "is-hidden" : ""}`}>
-        <div className="announcement-track">
-          <button
-            type="button"
-            className="announcement-arrow"
-            onClick={() => setAnnouncementIdx((i) => (i - 1 + ANNOUNCEMENTS.length) % ANNOUNCEMENTS.length)}
-            aria-label="Previous announcement"
-          >
-            ‹
-          </button>
-          <span>{currentAnnouncement.text}</span>
-          <button type="button" className="announcement-cta" onClick={() => go(currentAnnouncement.to)}>
-            {currentAnnouncement.cta} <Icon name="arrow" size={14} />
-          </button>
-          <div className="announcement-dots" aria-hidden="true">
-            {ANNOUNCEMENTS.map((item, idx) => (
-              <span key={item.to} className={`announcement-dot ${idx === announcementIdx ? "is-active" : ""}`} />
-            ))}
-          </div>
-          <button
-            type="button"
-            className="announcement-arrow"
-            onClick={() => setAnnouncementIdx((i) => (i + 1) % ANNOUNCEMENTS.length)}
-            aria-label="Next announcement"
-          >
-            ›
-          </button>
-        </div>
-        <button
-          type="button"
-          className="announcement-close"
-          onClick={() => setAnnouncementDismissed(true)}
-          aria-label="Dismiss announcement"
-        >
-          ×
-        </button>
-      </div>
-      <header className={`site-header ${scrolled ? "is-scrolled" : ""}`}>
-        <div className="nav-shell">
-          <Logo navigate={navigate} />
-          <nav className={`main-nav ${open ? "is-open" : ""}`} aria-label="Main navigation">
-            <button onClick={() => go("/")}>Home</button>
-            <div
-              className="nav-dropdown"
-              onMouseEnter={() => setMega(true)}
-              onMouseLeave={() => setMega(false)}
-            >
-              <button
-                type="button"
-                onClick={() => setMega((v) => !v)}
-                aria-expanded={mega}
-              >
-                <span>Courses</span>
-                <svg
-                  className={`chevron ${mega ? "is-open" : ""}`}
-                  width="14"
-                  height="14"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  aria-hidden="true"
-                >
-                  <path
-                    d="M4 6l4 4 4-4"
-                    stroke="currentColor"
-                    strokeWidth="1.6"
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                  />
-                </svg>
-              </button>
-              {mega && (
-                <div className="mega-menu" role="region" aria-label="Course categories and featured courses">
-                  <div className="mega-cats">
-                    {megaCategories.map((c) => {
-                      const active = selectedMegaCat?.slug === c.slug;
-                      return (
-                        <button
-                          key={c.slug}
-                          type="button"
-                          className={`mega-cat-btn ${active ? "is-active" : ""}`}
-                          onMouseEnter={() => setActiveMegaCat(c.slug)}
-                          onFocus={() => setActiveMegaCat(c.slug)}
-                          onClick={() => go(`/courses/${c.slug}`)}
-                        >
-                          <span>{c.name}</span>
-                          <span aria-hidden="true">›</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <div className="mega-courses-panel">
-                    <div className="mega-courses-grid">
-                      {megaCourses.map((course) => (
-                        <button
-                          key={course.slug}
-                          type="button"
-                          className="mega-course-card"
-                          onClick={() => go(`/course/${course.slug}`)}
-                        >
-                          {(course.featured || course.discount_percent > 0) && (
-                            <span className="mega-course-badge">
-                              {course.featured ? "Popular" : `Save ${course.discount_percent}%`}
-                            </span>
-                          )}
-                          <h4>{course.title}</h4>
-                          <div className="mega-course-meta">
-                            <span>{course.duration || course.qualification}</span>
-                            {course.price_available && (
-                              <strong>{formatCoursePrice(course.price, course.currency)}</strong>
-                            )}
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                    <div className="mega-footer">
-                      <button
-                        type="button"
-                        className="mega-view-all"
-                        onClick={() => go("/courses")}
-                      >
-                        View All Courses
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-            <button onClick={() => go("/programmes")}>Programmes</button>
-            <button onClick={() => go("/about")}>About</button>
-            <button onClick={() => go("/contact")}>Contact</button>
-          </nav>
-          <div className="nav-actions">
+      <header
+        className={`mesa-header ${scrolled ? "is-sticky" : ""} ${openMenu || open ? "is-menu-open" : ""}`}
+        onMouseLeave={scheduleMenuClose}
+        onMouseEnter={keepMenuOpen}
+      >
+        <div className="max-w-[1280px] mx-auto px-4 sm:px-6 lg:px-10 flex items-center justify-between gap-4">
+          <Logo navigate={(to) => { closeAllMenus(); go(to); }} />
+
+          {/* Desktop Navigation */}
+          <nav className="hidden lg:flex items-center gap-6" aria-label="Main navigation">
             <button
-              className="icon-button"
-              onClick={toggleTheme}
-              aria-label={`Switch to ${theme === "dark" ? "light" : "dark"} theme`}
+              type="button"
+              className={`mesa-nav-trigger ${openMenu === "courses" ? "is-open" : ""}`}
+              onMouseEnter={() => openMenuNow("courses")}
+              onClick={() => toggleMenuByClick("courses")}
+              aria-expanded={openMenu === "courses"}
+              aria-haspopup="true"
             >
-              <Icon name={theme === "dark" ? "sun" : "moon"} />
+              <span>Courses</span>
+              <svg
+                className={`transition-transform duration-200 ${openMenu === "courses" ? "rotate-180" : ""}`}
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+              >
+                <path d="M4 6l4 4 4-4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
             </button>
-            <button className="icon-button cart-link" onClick={() => go("/cart")} aria-label={`Cart, ${cartCount} items`}>
+
+            <button
+              type="button"
+              className={`mesa-nav-trigger ${openMenu === "programmes" ? "is-open" : ""}`}
+              onMouseEnter={() => openMenuNow("programmes")}
+              onClick={() => toggleMenuByClick("programmes")}
+              aria-expanded={openMenu === "programmes"}
+              aria-haspopup="true"
+            >
+              <span>Programmes</span>
+              <svg
+                className={`transition-transform duration-200 ${openMenu === "programmes" ? "rotate-180" : ""}`}
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+              >
+                <path d="M4 6l4 4 4-4" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+              </svg>
+            </button>
+
+            <button type="button" className="mesa-nav-trigger" onMouseEnter={() => setOpenMenu(null)} onClick={() => { closeAllMenus(); go("/bundles"); }}>
+              Bundles
+            </button>
+            <button type="button" className="mesa-nav-trigger" onMouseEnter={() => setOpenMenu(null)} onClick={() => { closeAllMenus(); go("/short-courses"); }}>
+              Short Courses
+            </button>
+            <button type="button" className="mesa-nav-trigger" onMouseEnter={() => setOpenMenu(null)} onClick={() => { closeAllMenus(); go("/resources"); }}>
+              Resources
+            </button>
+            <button type="button" className="mesa-nav-trigger" onMouseEnter={() => setOpenMenu(null)} onClick={() => { closeAllMenus(); go("/about"); }}>
+              About
+            </button>
+          </nav>
+
+          {/* Right Actions */}
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              className="icon-button cart-link"
+              onClick={() => { closeAllMenus(); go("/cart"); }}
+              aria-label={`Cart, ${cartCount} items`}
+            >
               <Icon name="cart" size={18} />
               <span className="cart-count" aria-hidden="true">{cartCount}</span>
             </button>
+
             {currentUser ? (
               <div style={{ position: "relative" }}>
                 <button
@@ -365,24 +393,62 @@ function Header({
                 )}
               </div>
             ) : (
-              <>
-                <button className="login-link" onClick={() => go("/login")}>
-                  Log in
-                </button>
-                <button className="button compact" onClick={() => go("/register")}>
-                  Get started
-                </button>
-              </>
+              <button
+                type="button"
+                className="hidden sm:inline-block whitespace-nowrap text-xs font-semibold text-[#fefaf5]/85 hover:text-[#6ed190] cursor-pointer px-2"
+                onClick={() => { closeAllMenus(); go("/login"); }}
+              >
+                Log in
+              </button>
             )}
+
             <button
-              className="icon-button menu-button"
-              onClick={() => setOpen(!open)}
+              type="button"
+              className="hidden sm:inline-flex mesa-header-cta"
+              onClick={() => { closeAllMenus(); go("/contact"); }}
+            >
+              <span className="mesa-cta-ripple" aria-hidden="true">
+                <span />
+              </span>
+              <span className="mesa-cta-title">
+                <span data-text="CHAT WITH US">CHAT WITH US</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className="lg:hidden icon-button menu-button"
+              onClick={() => {
+                setOpenMenu(null);
+                setOpen((v) => !v);
+              }}
               aria-label="Toggle menu"
+              aria-expanded={open}
             >
               <Icon name={open ? "close" : "menu"} />
             </button>
           </div>
         </div>
+
+        {/* Full-Width Editorial Mega Menu */}
+        <DesktopMegaMenu
+          openMenu={openMenu}
+          onClose={() => setOpenMenu(null)}
+          onKeepOpen={keepMenuOpen}
+          onScheduleClose={scheduleMenuClose}
+          navigate={(to) => go(to)}
+          categories={megaCategories}
+          courses={courses}
+        />
+
+        {/* Accessible Mobile Navigation Drawer */}
+        <MobileNavDrawer
+          open={open}
+          onClose={() => setOpen(false)}
+          navigate={(to) => go(to)}
+          categories={megaCategories}
+          loggedIn={!!currentUser}
+        />
       </header>
     </>
   );
@@ -483,20 +549,9 @@ function CourseCard({
 
 function Hero({ navigate }: { navigate: (to: string) => void }) {
   const reducedMotion = useReducedMotion();
-  const [threeReady, setThreeReady] = useState(false);
   const { scrollYProgress } = useScroll();
   const copyY = useTransform(scrollYProgress, [0, 0.16], [0, reducedMotion ? 0 : 70]);
   const visualY = useTransform(scrollYProgress, [0, 0.18], [0, reducedMotion ? 0 : -55]);
-
-  useEffect(() => {
-    if (reducedMotion || window.innerWidth < 760) return;
-    if ("requestIdleCallback" in window) {
-      const idle = window.requestIdleCallback(() => setThreeReady(true), { timeout: 1800 });
-      return () => window.cancelIdleCallback(idle);
-    }
-    const timer = globalThis.setTimeout(() => setThreeReady(true), 900);
-    return () => globalThis.clearTimeout(timer);
-  }, [reducedMotion]);
 
   return (
     <section className="hero">
@@ -575,11 +630,6 @@ function Hero({ navigate }: { navigate: (to: string) => void }) {
           animate={{ opacity: 1, scale: 1, rotateY: 0 }}
           transition={{ delay: 0.25, duration: 1.15 }}
         >
-          {threeReady && (
-            <Suspense fallback={null}>
-              <LearningUniverse />
-            </Suspense>
-          )}
           <div className="preview-glow" />
           <div className="preview-window preview-video-frame">
             <video
@@ -624,216 +674,114 @@ function Home({
   retry: () => void;
   addToCart: (course: CommerceCourse) => void;
   buyNow: (course: CommerceCourse) => void;
+  liveCategories?: PublicCategory[];
 }) {
+  const [navigatorOpen, setNavigatorOpen] = useState(false);
+
+  useEffect(() => {
+    const prevTitle = document.title;
+    document.title = "LearnIsphere | Professional Courses & Career-Focused Learning";
+
+    const metaDesc = document.querySelector('meta[name="description"]');
+    const prevDesc = metaDesc?.getAttribute("content") ?? null;
+    if (metaDesc) {
+      metaDesc.setAttribute(
+        "content",
+        "Explore structured short courses and career accelerator programmes across AI, Web Development, UI/UX Design, Data Analytics, Cloud, and Business Analysis at LearnIsphere.",
+      );
+    }
+
+    const origin = window.location.origin;
+    let canonical = document.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+    const createdCanonical = !canonical;
+    if (!canonical) {
+      canonical = document.createElement("link");
+      canonical.rel = "canonical";
+      document.head.appendChild(canonical);
+    }
+    const prevCanonical = canonical.getAttribute("href");
+    canonical.href = `${origin}/`;
+
+    const ldScript = document.createElement("script");
+    ldScript.type = "application/ld+json";
+    ldScript.text = JSON.stringify({
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "Organization",
+          name: "LearnIsphere",
+          url: `${origin}/`,
+        },
+        {
+          "@type": "WebSite",
+          name: "LearnIsphere",
+          url: `${origin}/`,
+        },
+      ],
+    });
+    document.head.appendChild(ldScript);
+
+    return () => {
+      document.title = prevTitle;
+      if (metaDesc && prevDesc !== null) {
+        metaDesc.setAttribute("content", prevDesc);
+      }
+      if (canonical) {
+        if (createdCanonical) {
+          canonical.remove();
+        } else if (prevCanonical) {
+          canonical.setAttribute("href", prevCanonical);
+        }
+      }
+      ldScript.remove();
+    };
+  }, []);
+
   return (
-    <main>
-      <Hero navigate={navigate} />
-      <SocialProofSection
-        courseCount={courses.length}
-        categoryCount={categories.length}
+    <main className="bg-[#081414]">
+      <MesaHero navigate={navigate} />
+      <HomeFacultyShowcase navigate={navigate} />
+      <HomeStandardSection
+        courses={courses}
+        navigate={navigate}
+        onOpenNavigator={() => setNavigatorOpen(true)}
       />
-      <section className="section categories-section">
-        <SectionHeading
-          eyebrow="Explore your direction"
-          title="Skills that move careers forward."
-          copy="Choose a focused starting point, then build capability through structured practice."
-          action={
-            <button className="text-link" onClick={() => navigate("/courses")}>
-              All categories <Icon name="arrow" size={17} />
-            </button>
-          }
-        />
-        <div className="category-grid">
-          {categories.slice(0, 8).map((category, index) => (
-            <button
-              className="category-card"
-              key={category.slug}
-              onClick={() => navigate(`/courses/${category.slug}`)}
-            >
-              <span className="category-number">0{index + 1}</span>
-              <span
-                className="category-icon"
-                style={{ "--accent": category.accent } as React.CSSProperties}
-              >
-                <CategoryIcon slug={category.slug} size={22} />
-              </span>
-              <h3>{category.name}</h3>
-              <p>{category.short}</p>
-              <span className="card-arrow">
-                <Icon name="arrow" />
-              </span>
-            </button>
-          ))}
-        </div>
-      </section>
-      <section className="section muted-section">
-        <SectionHeading
-          eyebrow="Featured programmes"
-          title="Deep learning. Practical outcomes."
-          copy="Structured programmes designed to help you apply new knowledge with clarity."
-        />
-        <div className="course-grid">
-          {courses
-            .filter((c) => c.featured)
-            .map((c) => (
-              <CourseCard key={c.slug} course={c} navigate={navigate} addToCart={addToCart} buyNow={buyNow} />
-            ))}
-        </div>
-        {loading ? (
-          <p className="catalogue-status">Loading featured courses…</p>
-        ) : error ? (
-          <p className="catalogue-status" role="alert">{error} <button className="text-link" onClick={retry}>Try again</button></p>
-        ) : !courses.length ? (
-          <p className="catalogue-status">No featured courses are currently published.</p>
-        ) : null}
-      </section>
-      <section className="section split-feature" id="approach">
-        <div className="feature-visual">
-          <img
-            src="https://images.unsplash.com/photo-1758270705317-3ef6142d306f?auto=format&fit=crop&w=1200&q=84"
-            alt="Students collaborating around a laptop"
-          />
-          <div className="visual-note">
-            <span>Learn by doing</span>
-            <strong>Projects turn knowledge into capability.</strong>
-          </div>
-        </div>
-        <div className="feature-copy">
-          <span className="eyebrow">Why LearnIsphere</span>
-          <h2>A learning journey designed around progress.</h2>
-          <p>
-            We connect clear teaching with guided practice, feedback and meaningful milestones—so
-            you always know what you are learning and why it matters.
-          </p>
-          <div className="feature-list">
-            {[
-              [
-                "01",
-                "Structured pathways",
-                "Move through carefully sequenced concepts without losing the bigger picture.",
-              ],
-              [
-                "02",
-                "Practical projects",
-                "Apply ideas to realistic tasks that help build confidence and evidence.",
-              ],
-              ["03", "Visible progress", "Understand what you have completed and what comes next."],
-            ].map((item) => (
-              <div key={item[0]}>
-                <span>{item[0]}</span>
-                <div>
-                  <h3>{item[1]}</h3>
-                  <p>{item[2]}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-          <button className="button secondary" onClick={() => navigate("/about")}>
-            Our learning approach <Icon name="arrow" />
+      <MesaFeaturedCourses
+        courses={courses}
+        loading={loading}
+        navigate={navigate}
+        addToCart={addToCart}
+        buyNow={buyNow}
+      />
+      {error && (
+        <div className="max-w-[1280px] mx-auto px-6 py-3 text-xs text-amber-300">
+          {error}{" "}
+          <button className="underline font-bold" onClick={retry}>
+            Retry
           </button>
         </div>
-      </section>
-      <section className="section journey-section">
-        <SectionHeading
-          eyebrow="How it works"
-          title="From curiosity to completion."
-          copy="A simple journey, supported at every meaningful step."
-        />
-        <div className="journey-line">
-          {["Discover", "Enrol", "Learn", "Practice", "Complete", "Earn certificate"].map(
-            (step, index) => (
-              <div key={step}>
-                <span>{String(index + 1).padStart(2, "0")}</span>
-                <h3>{step}</h3>
-                <p>
-                  {
-                    [
-                      "Find a pathway that fits your goal.",
-                      "Choose your course and confirm access.",
-                      "Work through clear, focused lessons.",
-                      "Apply skills through guided activities.",
-                      "Meet the configured requirements.",
-                      "Receive recognition when eligible.",
-                    ][index]
-                  }
-                </p>
-              </div>
-            ),
-          )}
-        </div>
-      </section>
-      <section className="section short-section">
-        <div className="short-intro">
-          <span className="eyebrow">Short courses</span>
-          <h2>Focused learning for the skill you need now.</h2>
-          <p>Build a specific capability through concise, practical learning.</p>
-          <button className="button" onClick={() => navigate("/short-courses")}>
-            Browse short courses <Icon name="arrow" />
-          </button>
-        </div>
-        <div className="short-list">
-          {shortCourseNames.map((name, index) => (
-            <button key={name} onClick={() => navigate("/short-courses")}>
-              <span>{String(index + 1).padStart(2, "0")}</span>
-              <strong>{name}</strong>
-              <Icon name="arrow" />
-            </button>
-          ))}
-        </div>
-      </section>
-      <section className="section instructor-section">
-        <SectionHeading
-          eyebrow="Meet your guides"
-          title="Learn with experienced practitioners."
-          copy="Sample instructor profiles shown for interface review. Final identities and credentials will be verified before publication."
-        />
-        <div className="instructor-grid">
-          {instructors.map((person, index) => (
-            <article key={person.name}>
-              <div>
-                <img src={person.image} alt={`Sample instructor ${person.name}`} />
-                <span>Sample profile</span>
-              </div>
-              <small>0{index + 1}</small>
-              <h3>{person.name}</h3>
-              <p>{person.area}</p>
-            </article>
-          ))}
-        </div>
-      </section>
-      <section className="section testimonial-section">
-        <span className="eyebrow">Student perspective</span>
-        <blockquote>
-          “The best learning experiences make the next step feel clear—and give you the confidence
-          to take it.”
-        </blockquote>
-        <p>
-          Illustrative testimonial copy for interface preview only. Not a genuine student review.
-        </p>
-      </section>
-      <section className="section faq-section">
-        <div>
-          <span className="eyebrow">Questions, answered</span>
-          <h2>Everything you need to know before you begin.</h2>
-          <p>Can’t find your answer? Our team can help.</p>
-          <button className="text-link" onClick={() => navigate("/contact")}>
-            Talk to us <Icon name="arrow" size={17} />
-          </button>
-        </div>
-        <div className="faq-list">
-          {faqs.map(([q, a]) => (
-            <details key={q}>
-              <summary>
-                {q}
-                <span>+</span>
-              </summary>
-              <p>{a}</p>
-            </details>
-          ))}
-        </div>
-      </section>
+      )}
+      {/* <CourseShowcaseSection navigate={navigate} /> */}
+      <MesaSneakPeekSection navigate={navigate} />
+      <CubertoCoursesSection navigate={navigate} />
+      <HomeToolkitExplorer
+        courses={courses}
+        navigate={navigate}
+        onOpenNavigator={() => setNavigatorOpen(true)}
+      />
       <HomeBundlesSection navigate={navigate} />
+      <MesaTimelineAndDates navigate={navigate} />
+      <HomeSplitFaq
+        navigate={navigate}
+        onOpenNavigator={() => setNavigatorOpen(true)}
+      />
       <FinalCta navigate={navigate} />
+      <HomeLearningNavigatorModal
+        open={navigatorOpen}
+        onClose={() => setNavigatorOpen(false)}
+        courses={courses}
+        navigate={navigate}
+      />
     </main>
   );
 }
@@ -932,18 +880,47 @@ function CourseCatalogue({
       ),
     [courses, query, category, type],
   );
+  const categoryMatchingCourses = useMemo(
+    () =>
+      initialCategory
+        ? courses.filter(
+            (c) =>
+              categoryName === "All" ||
+              c.category.toLowerCase() === categoryName.toLowerCase(),
+          )
+        : courses,
+    [courses, initialCategory, categoryName],
+  );
   return (
     <main className="inner-page">
-      <PageHero
-        eyebrow={initialCategory ? "Learning category" : "Course catalogue"}
-        title={initialCategory ? categoryName : "Find the learning that fits your next move."}
-        copy={
-          initialCategory
-            ? matchedCat?.short || ""
-            : "Explore professional programmes, certifications, SAP modules and focused short courses."
-        }
-      />
-      <section className="section catalogue">
+      {initialCategory ? (
+        <CategoryEditorialHero
+          slug={matchedCat?.slug || initialCategory}
+          name={categoryName !== "All" ? categoryName : initialCategory.replace(/-/g, " ")}
+          description={matchedCat?.short}
+          categoryImageUrl={
+            matchedCat && "image_url" in matchedCat
+              ? (matchedCat as PublicCategory).image_url
+              : undefined
+          }
+          matchingCourses={categoryMatchingCourses}
+          navigate={navigate}
+          catalogueId="category-catalogue"
+        />
+      ) : (
+        <section className="cc-hero" aria-labelledby="catalogue-hero-title">
+          <div className="cc-inner">
+            <span className="ed-eyebrow">Course Catalogue</span>
+            <h1 id="catalogue-hero-title" className="cc-hero__title">
+              Find the learning that fits your <em className="ed-accent">next move.</em>
+            </h1>
+            <p className="cc-hero__lede">
+              Explore professional programmes, certifications, SAP modules and focused short courses.
+            </p>
+          </div>
+        </section>
+      )}
+      <section className="section catalogue" id="category-catalogue">
         <div className="filter-bar">
           <label className="search-box">
             <Icon name="search" />
@@ -976,10 +953,11 @@ function CourseCatalogue({
           </select>
         </div>
         <div className="result-row">
-          <p>
-            <strong>{loading ? "—" : filtered.length}</strong> learning options
+          <p aria-live="polite">
+            <strong>{loading ? "—" : filtered.length}</strong> learning{" "}
+            {filtered.length === 1 ? "option" : "options"}
           </p>
-            <span>Prices are provided by LearnIsphere</span>
+          <span>Prices are provided by LearnIsphere</span>
         </div>
         {loading ? (
             <div className="empty-state"><p>Loading courses and prices…</p></div>
@@ -987,12 +965,12 @@ function CourseCatalogue({
             <div className="empty-state" role="alert">
               <h3>Courses are temporarily unavailable</h3>
               <p>{error}</p>
-              <button className="button secondary" onClick={retry}>Try again</button>
+              <button className="cc-btn-secondary" onClick={retry}>Try again</button>
             </div>
         ) : filtered.length ? (
-          <div className="course-grid">
+          <div className={`cc-grid cc-grid--${Math.min(3, filtered.length)}`}>
             {filtered.map((c) => (
-                <CourseCard key={c.slug} course={c} navigate={navigate} addToCart={addToCart} buyNow={buyNow} />
+              <RefinedCourseCard key={c.slug} course={c} navigate={navigate} addToCart={addToCart} buyNow={buyNow} />
             ))}
           </div>
         ) : (
@@ -1000,7 +978,7 @@ function CourseCatalogue({
             <h3>No matching courses</h3>
             <p>Try a broader search or clear one of your filters.</p>
             <button
-              className="button secondary"
+              className="cc-btn-secondary"
               onClick={() => {
                 setQuery("");
                 setCategory("All");
@@ -1042,12 +1020,14 @@ function ShortCourses({
   const short = courses.filter((c) => c.type === "Short course");
   return (
     <main className="inner-page">
-      <PageHero
-        eyebrow="Short courses"
-        title="Targeted skills. Built for momentum."
-        copy="Choose an individual course and review its published price, learning outcomes and curriculum."
+      <ShortCoursesHero
+        courses={short}
+        fallbackTracks={shortCourseNames}
+        navigate={navigate}
+        listId="short-course-list"
+        stepsId="how-short-courses-work"
       />
-      <section className="section">
+      <section className="section" id="short-course-list">
         <div className="pill-cloud">
           {shortCourseNames.map((x) => (
             <span key={x}>{x}</span>
@@ -1058,9 +1038,9 @@ function ShortCourses({
           title="Start with one practical skill."
           copy="Prices and availability come from LearnIsphere course records. Courses without a published price cannot be purchased."
         />
-        <div className="course-grid">
+        <div className={`cc-grid cc-grid--${Math.min(3, Math.max(1, short.length))}`}>
           {short.map((c) => (
-            <CourseCard course={c} navigate={navigate} addToCart={addToCart} buyNow={buyNow} key={c.slug} />
+            <RefinedCourseCard course={c} navigate={navigate} addToCart={addToCart} buyNow={buyNow} key={c.slug} />
           ))}
         </div>
       </section>
@@ -1238,175 +1218,222 @@ function ContentPage({
   );
 }
 
-function Contact() {
-  const [sent, setSent] = useState(false);
-  const submit = (e: FormEvent) => {
-    e.preventDefault();
-    setSent(true);
-  };
-  return (
-    <main className="inner-page">
-      <PageHero
-        eyebrow="Contact"
-        title="Let’s find the right next step."
-        copy="Ask about a course, programme, team learning or the LearnIsphere experience."
-      />
-      <section className="section contact-grid">
-        <div className="contact-copy">
-          <span className="eyebrow">Talk to our team</span>
-          <h2>Good questions are a great place to start.</h2>
-          <p>
-            This demonstration form does not send data to a server. Backend delivery and consent
-            records will be connected in a later phase.
-          </p>
-          <div>
-            <span>General enquiries</span>
-            <strong>hello@learnisphere.example</strong>
-          </div>
-          <div>
-            <span>Programme guidance</span>
-            <strong>admissions@learnisphere.example</strong>
-          </div>
-        </div>
-        {sent ? (
-          <div className="form-success">
-            <span>
-              <Icon name="check" />
-            </span>
-            <h2>Thanks for your message.</h2>
-            <p>
-              This is a frontend demonstration, so nothing was transmitted. The completed interface
-              is ready for a secure form endpoint.
-            </p>
-            <button className="button secondary" onClick={() => setSent(false)}>
-              Send another
-            </button>
-          </div>
-        ) : (
-          <form className="contact-form" onSubmit={submit}>
-            <div className="field-row">
-              <label>
-                First name
-                <input required name="firstName" />
-              </label>
-              <label>
-                Last name
-                <input required name="lastName" />
-              </label>
-            </div>
-            <label>
-              Email address
-              <input required type="email" name="email" />
-            </label>
-            <label>
-              I’m interested in
-              <select name="interest">
-                <option>Choosing a course</option>
-                <option>Professional programmes</option>
-                <option>Short courses</option>
-                <option>Team learning</option>
-                <option>General enquiry</option>
-              </select>
-            </label>
-            <label>
-              How can we help?
-              <textarea required rows={5} name="message" />
-            </label>
-            <label className="check-field">
-              <input type="checkbox" required />
-              <span>
-                I agree to be contacted about this enquiry. No marketing subscription is implied.
-              </span>
-            </label>
-            <button className="button" type="submit">
-              Send enquiry <Icon name="arrow" />
-            </button>
-          </form>
-        )}
-      </section>
-    </main>
-  );
-}
-
 function FinalCta({ navigate }: { navigate: (to: string) => void }) {
+  const containerVariants = {
+    hidden: {},
+    visible: {
+      transition: {
+        staggerChildren: 0.08,
+      },
+    },
+  };
+
+  const itemVariants = {
+    hidden: { opacity: 0, y: 16 },
+    visible: {
+      opacity: 1,
+      y: 0,
+      transition: { duration: 0.45, ease: [0.22, 1, 0.36, 1] as const },
+    },
+  };
+
   return (
-    <section className="final-cta">
-      <div className="cta-orb" />
-      <span className="eyebrow">Your next step</span>
-      <h2>Build the future you can see.</h2>
-      <p>Explore practical learning designed to turn curiosity into confidence.</p>
-      <div>
-        <button className="button light" onClick={() => navigate("/courses")}>
-          Explore learning paths <Icon name="arrow" />
-        </button>
-        <button className="button ghost" onClick={() => navigate("/contact")}>
-          Talk to our team
-        </button>
+    <section className="hm-final-cta" aria-labelledby="hm-final-cta-heading">
+      <div className="hm-final-cta-glow" aria-hidden="true" />
+      <div className="hm-container hm-final-cta-inner">
+        <div className="hm-final-cta-mark" aria-hidden="true">
+          <SignatureRibbonMark variant="lime" />
+        </div>
+        <motion.div
+          className="hm-final-cta-content"
+          initial="hidden"
+          whileInView="visible"
+          viewport={{ once: true, amount: 0.2 }}
+          variants={containerVariants}
+        >
+          <motion.p variants={itemVariants} className="hm-eyebrow">
+            YOUR NEXT STEP
+          </motion.p>
+          <motion.h2
+            id="hm-final-cta-heading"
+            variants={itemVariants}
+            className="hm-final-cta-title"
+          >
+            Build the <span className="hm-serif-accent">future</span> you can see.
+          </motion.h2>
+          <motion.p variants={itemVariants} className="hm-final-cta-copy">
+            Knowledge. Capability. Possibility. Your next step begins with LearnIsphere.
+          </motion.p>
+          <motion.div variants={itemVariants} className="hm-final-cta-actions">
+            <button
+              type="button"
+              onClick={() => navigate("/courses")}
+              className="hm-btn-lime"
+            >
+              Explore Learning Paths <Icon name="arrow" size={16} />
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate("/contact")}
+              className="hm-btn-ghost"
+            >
+              Talk to Our Team
+            </button>
+          </motion.div>
+        </motion.div>
       </div>
     </section>
   );
 }
 
-function Footer({ navigate }: { navigate: (to: string) => void }) {
-  const [subscribed, setSubscribed] = useState(false);
+function Footer({
+  navigate,
+  siteSettings,
+}: {
+  navigate: (to: string) => void;
+  siteSettings?: {
+    institute_name?: string;
+    footer_text?: string;
+    copyright_text?: string;
+    facebook_url?: string;
+    instagram_url?: string;
+    linkedin_url?: string;
+    youtube_url?: string;
+    twitter_x_url?: string;
+    whatsapp_number?: string;
+    github_url?: string;
+  } | null;
+}) {
   return (
-    <footer>
-      <div className="footer-top">
-        <div className="footer-brand">
+    <footer className="mesa-footer pt-16 pb-8 px-4 sm:px-6 lg:px-10">
+      <div className="max-w-[1280px] mx-auto grid gap-10 sm:grid-cols-2 lg:grid-cols-4 pb-12">
+        {/* Column 1: Brand, Contact & Social */}
+        <div className="space-y-4">
           <Logo navigate={navigate} />
-          <p>
-            Learn. Build. Grow.
-            <br />
-            Advance your career.
+          <p className="text-xs text-[#c5c5c5] leading-relaxed max-w-xs">
+            {siteSettings?.footer_text ||
+              "Empowering ambitious learners worldwide with practical tech, AI, and product skills."}
           </p>
-          <span>Worldwide online learning</span>
-        </div>
-        <div>
-          <h3>Explore</h3>
-          <button onClick={() => navigate("/courses")}>All courses</button>
-          <button onClick={() => navigate("/programmes")}>Professional programmes</button>
-          <button onClick={() => navigate("/short-courses")}>Short courses</button>
-          <button onClick={() => navigate("/courses/sap")}>SAP training</button>
-        </div>
-        <div>
-          <h3>LearnIsphere</h3>
-          <button onClick={() => navigate("/about")}>About us</button>
-          <button onClick={() => navigate("/resources")}>Resources</button>
-          <button onClick={() => navigate("/contact")}>Contact</button>
-          <button onClick={() => navigate("/contact")}>Support</button>
-        </div>
-        <div className="newsletter">
-          <h3>A useful note, occasionally.</h3>
-          <p>Learning ideas and new course updates. Demo signup only.</p>
-          {subscribed ? (
-            <strong>Preview subscribed — no data was sent.</strong>
-          ) : (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                setSubscribed(true);
-              }}
+          <div className="space-y-1 text-xs">
+            <p className="text-xs font-semibold uppercase tracking-wider text-[#d9e38a]">Contact</p>
+            <a
+              href="mailto:support@learnisphere.com"
+              className="text-[#c5c5c5] hover:text-white transition"
             >
-              <input
-                required
-                type="email"
-                aria-label="Email for newsletter"
-                placeholder="Email address"
-              />
-              <button aria-label="Subscribe">
-                <Icon name="arrow" />
+              support@learnisphere.com
+            </a>
+          </div>
+          <div className="flex flex-wrap gap-2.5 pt-1">
+            {[
+              ["LinkedIn", siteSettings?.linkedin_url],
+              ["YouTube", siteSettings?.youtube_url],
+              ["X", siteSettings?.twitter_x_url],
+              ["GitHub", siteSettings?.github_url],
+            ].map(([name, url]) =>
+              url ? (
+                <a
+                  key={name}
+                  href={url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="rounded-full border border-[#6ed190]/30 bg-[#0b1818] px-3 py-1.5 text-[11px] font-semibold text-[#c5c5c5] hover:border-[#d9e38a] hover:text-[#d9e38a] transition"
+                >
+                  {name}
+                </a>
+              ) : null
+            )}
+          </div>
+        </div>
+
+        {/* Column 2: Explore Learning */}
+        <div className="space-y-3 text-xs">
+          <h3 className="text-xs font-semibold text-[#d9e38a] uppercase tracking-wider">
+            Explore Learning
+          </h3>
+          <ul className="space-y-2.5 text-[#c5c5c5]">
+            <li>
+              <button onClick={() => navigate("/courses")} className="hover:text-white transition">
+                All Courses
               </button>
-            </form>
-          )}
+            </li>
+            <li>
+              <button onClick={() => navigate("/programmes")} className="hover:text-white transition">
+                Career Accelerator Programmes
+              </button>
+            </li>
+            <li>
+              <button onClick={() => navigate("/bundles")} className="hover:text-white transition">
+                Course Bundles
+              </button>
+            </li>
+            <li>
+              <button onClick={() => navigate("/short-courses")} className="hover:text-white transition">
+                Short Courses
+              </button>
+            </li>
+          </ul>
+        </div>
+
+        {/* Column 3: About & Journal */}
+        <div className="space-y-3 text-xs">
+          <h3 className="text-xs font-semibold text-[#d9e38a] uppercase tracking-wider">
+            About &amp; Journal
+          </h3>
+          <ul className="space-y-2.5 text-[#c5c5c5]">
+            <li>
+              <button onClick={() => navigate("/about")} className="hover:text-white transition">
+                About LearnIsphere
+              </button>
+            </li>
+            <li>
+              <button onClick={() => navigate("/resources")} className="hover:text-white transition">
+                Resources &amp; Editorial Guides
+              </button>
+            </li>
+            <li>
+              <button onClick={() => navigate("/verify")} className="hover:text-white transition">
+                Verify a Certificate
+              </button>
+            </li>
+          </ul>
+        </div>
+
+        {/* Column 4: Support & Legal */}
+        <div className="space-y-3 text-xs">
+          <h3 className="text-xs font-semibold text-[#d9e38a] uppercase tracking-wider">
+            Support &amp; Legal
+          </h3>
+          <ul className="space-y-2.5 text-[#c5c5c5]">
+            <li>
+              <button onClick={() => navigate("/contact")} className="hover:text-white transition">
+                Talk to Our Team
+              </button>
+            </li>
+            <li>
+              <button onClick={() => navigate("/privacy-policy")} className="hover:text-white transition">
+                Privacy Policy
+              </button>
+            </li>
+            <li>
+              <button onClick={() => navigate("/terms")} className="hover:text-white transition">
+                Terms of Use
+              </button>
+            </li>
+          </ul>
         </div>
       </div>
-      <div className="footer-bottom">
-        <span>© {new Date().getFullYear()} LearnIsphere. Frontend preview.</span>
-        <div>
-          <button>Privacy</button>
-          <button>Cookies</button>
-          <button>Terms</button>
-          <button>Accessibility</button>
+
+      <div className="max-w-[1280px] mx-auto border-t border-[#858585]/40 pt-5 flex flex-wrap items-center justify-between gap-4 text-xs">
+        <span className="text-[#c5c5c5]">
+          {siteSettings?.copyright_text || `© ${new Date().getFullYear()} LearnIsphere. All rights reserved.`}
+        </span>
+        <div className="flex flex-wrap gap-6 text-[#6ed190]">
+          <button onClick={() => navigate("/privacy-policy")} className="hover:underline">
+            Privacy policy
+          </button>
+          <button onClick={() => navigate("/terms")} className="hover:underline">
+            Terms of use
+          </button>
         </div>
       </div>
     </footer>
@@ -1415,7 +1442,11 @@ function Footer({ navigate }: { navigate: (to: string) => void }) {
 
 export default function App() {
   const { page, navigate } = useRouter();
-  const [theme, setTheme] = useState(() => document.documentElement.dataset.theme || "dark");
+  const [theme, setTheme] = useState("dark");
+  useEffect(() => {
+    document.documentElement.dataset.theme = "dark";
+    localStorage.setItem("learnisphere-theme", "dark");
+  }, []);
   const [catalog, setCatalog] = useState<{ courses: CommerceCourse[]; loading: boolean; error: string }>({
     courses: [],
     loading: true,
@@ -1425,6 +1456,44 @@ export default function App() {
   const [cartSlugs, setCartSlugs] = useState<string[]>(readCart);
   const [currentUser, setCurrentUser] = useState<AuthUser | null>(null);
   const [liveCategories, setLiveCategories] = useState<PublicCategory[]>([]);
+  const [liveAnnouncements, setLiveAnnouncements] = useState<{ text: string; cta: string; to: string }[]>([]);
+  const [siteSettings, setSiteSettings] = useState<{
+    institute_name?: string;
+    footer_text?: string;
+    copyright_text?: string;
+    facebook_url?: string;
+    instagram_url?: string;
+    linkedin_url?: string;
+    youtube_url?: string;
+    twitter_x_url?: string;
+    whatsapp_number?: string;
+    github_url?: string;
+    maintenance_mode?: boolean;
+    maintenance_message?: string;
+  } | null>(null);
+
+  useEffect(() => {
+    commerceApi
+      .getPublicSettings()
+      .then((res) => {
+        if (res?.settings) setSiteSettings(res.settings);
+      })
+      .catch(() => {});
+    commerceApi
+      .getWebsiteAnnouncements()
+      .then((res) => {
+        if (res?.announcements?.length) {
+          setLiveAnnouncements(
+            res.announcements.map((a) => ({
+              text: a.text,
+              cta: a.cta_label || "Learn more",
+              to: a.cta_url || "/courses",
+            })),
+          );
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     fetch("/api/categories/", { credentials: "same-origin" })
@@ -1534,7 +1603,7 @@ export default function App() {
     ) : catalog.error ? (
       <main className="inner-page"><section className="section empty-state" role="alert"><h2>Course details are unavailable</h2><p>{catalog.error}</p><button className="button secondary" onClick={retryCatalog}>Try again</button></section></main>
     ) : course ? (
-      <CourseDetailPage course={course} navigate={navigate} addToCart={addToCart} buyNow={buyNow} />
+      <CourseDetailPage course={course} allCourses={catalog.courses} navigate={navigate} addToCart={addToCart} buyNow={buyNow} />
     ) : (
       <main className="inner-page"><section className="section empty-state"><h2>Course not found</h2><p>This course is unpublished or no longer available.</p><button className="button" onClick={() => navigate("/courses")}>Browse courses</button></section></main>
     );
@@ -1544,16 +1613,49 @@ export default function App() {
     content = <CartPage courses={catalog.courses} cartSlugs={cartSlugs} removeFromCart={removeFromCart} navigate={navigate} />;
   else if (page.name === "checkout")
     content = <CheckoutPage courses={catalog.courses} cartSlugs={cartSlugs} clearCart={clearCart} navigate={navigate} />;
-  else if (page.name === "programmes") content = <Programmes navigate={navigate} />;
+  else if (page.name === "programmes")
+    content = (
+      <CareerProgrammesPage
+        courses={catalog.courses}
+        loading={catalog.loading}
+        navigate={navigate}
+      />
+    );
   else if (page.name === "verify-certificate")
     content = <CertificateVerifyPage identifier={page.identifier} navigate={navigate} />;
   else if (page.name === "instructor-invite")
     content = <InstructorInvitePage navigate={navigate} />;
-  else if (page.name === "about" || page.name === "resources")
-    content = <ContentPage kind={page.name} navigate={navigate} />;
-  else content = <Contact />;
+  else if (page.name === "about")
+    content = (
+      <AboutPage
+        navigate={navigate}
+        courses={catalog.courses}
+        categoriesCount={
+          liveCategories.length > 0 ? liveCategories.length : categories.length
+        }
+        siteSettings={siteSettings}
+      />
+    );
+  else if (page.name === "resources")
+    content = <ResourcesListingPage navigate={navigate} />;
+  else if (page.name === "resource-detail")
+    content = <ResourceArticleDetailPage slug={page.slug} navigate={navigate} />;
+  else
+    content = (
+      <ContactPage
+        navigate={navigate}
+        courses={catalog.courses}
+        liveCategories={liveCategories}
+        siteSettings={siteSettings}
+      />
+    );
   return (
     <Experience>
+      {siteSettings?.maintenance_mode && (
+        <div style={{ background: "#7f1d1d", color: "#fecaca", padding: "10px 16px", textAlign: "center", fontSize: "0.85rem", fontWeight: 600, borderBottom: "1px solid #b91c1c" }}>
+          ⚠️ Scheduled Maintenance: {siteSettings.maintenance_message || "LearnIsphere is undergoing maintenance."}
+        </div>
+      )}
       <Header
         navigate={navigate}
         theme={theme}
@@ -1563,9 +1665,10 @@ export default function App() {
         onLogout={handleLogout}
         courses={catalog.courses}
         liveCategories={liveCategories}
+        announcementsList={liveAnnouncements}
       />
       {content}
-      <Footer navigate={navigate} />
+      <Footer navigate={navigate} siteSettings={siteSettings} />
     </Experience>
   );
 }

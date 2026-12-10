@@ -40,6 +40,13 @@ export default defineConfig(({ mode }) => {
           target: process.env.DASHBOARD_PROXY || "http://127.0.0.1:3000",
           changeOrigin: true,
           ws: true,
+          configure: (proxy) => {
+            proxy.on("proxyReq", (proxyReq, req) => {
+              if (req.headers.host) {
+                proxyReq.setHeader("x-forwarded-host", req.headers.host);
+              }
+            });
+          },
         },
         "/api": {
           target: process.env.DJANGO_API_PROXY || "http://127.0.0.1:8001",

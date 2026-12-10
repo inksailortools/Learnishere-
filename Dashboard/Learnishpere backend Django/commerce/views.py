@@ -30,13 +30,20 @@ from .models import (
     CourseModule,
     CourseResourceDocument,
     Coupon,
+    CouponAuditLog,
+    CouponRedemption,
+    CourseReview,
     Enrollment,
     LessonProgress,
     MuxVideoAsset,
     Order,
     OrderItem,
     Payment,
+    PlatformSetting,
     Refund,
+    ReviewAuditLog,
+    ReviewReport,
+    SettingsAuditLog,
     StudentAchievement,
     StudentDailyActivity,
     StudentNotification,
@@ -526,7 +533,9 @@ def _decimal_setting(value, label):
         raise ValueError(f"{label} is not configured correctly.") from exc
 
 
-def _coupon_discount(coupon, subtotal, student, now):
+def _coupon_discount(coupon, subtotal, student, now, courses=None, bundle=None):
+    if getattr(coupon, "is_archived", False):
+        raise ValueError("This coupon is no longer available.")
     if not coupon.is_active:
         raise ValueError("This coupon is not active.")
     if coupon.starts_at and coupon.starts_at > now:
@@ -535,25 +544,72 @@ def _coupon_discount(coupon, subtotal, student, now):
         raise ValueError("This coupon has expired.")
     if coupon.currency != "INR":
         raise ValueError("This coupon is not valid for this currency.")
+    if getattr(coupon, "min_order_amount", None) is not None and subtotal < coupon.min_order_amount:
+        raise ValueError(f"Minimum order amount of ₹{coupon.min_order_amount} required for this coupon.")
+    if getattr(coupon, "new_students_only", False) and student and student.is_authenticated:
+        has_prior_orders = Order.objects.filter(
+            student=student,
+            status__in=(Order.Status.PAID, Order.Status.TEST_SUCCESS),
+        ).exists()
+        if has_prior_orders:
+            raise ValueError("This coupon is exclusively reserved for first-time learners.")
+
+    # Target restrictions
+    if hasattr(coupon, "applicable_courses") and coupon.applicable_courses.exists():
+        if not courses:
+            raise ValueError("This coupon is only valid for specific courses.")
+        allowed_course_ids = set(coupon.applicable_courses.values_list("id", flat=True))
+        if not any(course.id in allowed_course_ids for course in courses):
+            raise ValueError("This coupon is not applicable to any of the selected courses.")
+
+    if hasattr(coupon, "applicable_bundles") and coupon.applicable_bundles.exists():
+        if not bundle:
+            raise ValueError("This coupon is only valid for specific course bundles.")
+        allowed_bundle_ids = set(coupon.applicable_bundles.values_list("id", flat=True))
+        if bundle.id not in allowed_bundle_ids:
+            raise ValueError("This coupon is not applicable to this course bundle.")
+
+    if hasattr(coupon, "applicable_categories") and coupon.applicable_categories.exists():
+        allowed_cat_ids = set(coupon.applicable_categories.values_list("id", flat=True))
+        courses_to_check = list(courses) if courses else []
+        if bundle and hasattr(bundle, "bundle_courses"):
+            courses_to_check.extend([bc.course for bc in bundle.bundle_courses.select_related("course").all()])
+        matched = False
+        for c in courses_to_check:
+            # Check category matching (could be ForeignKey or string category)
+            if hasattr(c, "category_id") and c.category_id in allowed_cat_ids:
+                matched = True
+                break
+            if hasattr(c, "category") and hasattr(c.category, "id") and c.category.id in allowed_cat_ids:
+                matched = True
+                break
+        if not matched:
+            raise ValueError("This coupon is not applicable to courses in this category.")
+
     if coupon.max_uses is not None:
         used = Order.objects.filter(
             coupon=coupon,
-            status__in=(Order.Status.PAID, Order.Status.REFUNDED, Order.Status.PARTIALLY_REFUNDED),
+            status__in=(Order.Status.PAID, Order.Status.TEST_SUCCESS, Order.Status.REFUNDED, Order.Status.PARTIALLY_REFUNDED),
         ).count()
         if used >= coupon.max_uses:
-            raise ValueError("This coupon has reached its usage limit.")
-    if coupon.max_uses_per_user is not None:
+            raise ValueError("This coupon has reached its maximum usage limit.")
+    if coupon.max_uses_per_user is not None and student and student.is_authenticated:
         used_by_student = Order.objects.filter(
             coupon=coupon,
             student=student,
-            status__in=(Order.Status.PAID, Order.Status.REFUNDED, Order.Status.PARTIALLY_REFUNDED),
+            status__in=(Order.Status.PAID, Order.Status.TEST_SUCCESS, Order.Status.REFUNDED, Order.Status.PARTIALLY_REFUNDED),
         ).count()
         if used_by_student >= coupon.max_uses_per_user:
             raise ValueError("You have already used this coupon the maximum number of times.")
+
     if coupon.discount_type == Coupon.DiscountType.PERCENT:
         amount = (subtotal * coupon.discount_value / Decimal("100")).quantize(CENT, rounding=ROUND_HALF_UP)
     else:
         amount = coupon.discount_value
+
+    if getattr(coupon, "max_discount_amount", None) is not None and amount > coupon.max_discount_amount:
+        amount = coupon.max_discount_amount
+
     return min(amount, subtotal)
 
 
@@ -576,7 +632,7 @@ def _quote(courses, coupon, student):
             raise ValueError(f"{course.title} does not have a published price yet.")
         prices.append((course, price))
     subtotal = sum((price for _, price in prices), Decimal("0.00")).quantize(CENT)
-    discount = _coupon_discount(coupon, subtotal, student, now) if coupon else Decimal("0.00")
+    discount = _coupon_discount(coupon, subtotal, student, now, courses=courses) if coupon else Decimal("0.00")
     try:
         tax_rate = _decimal_setting(settings.COMMERCE_TAX_RATE, "Tax rate")
     except ValueError as exc:
@@ -692,6 +748,16 @@ def _confirm_paid(order_id, payment_id, provider_data):
             order.status = Order.Status.PAID
             order.paid_at = timezone.now()
             order.save(update_fields=("status", "paid_at", "updated_at"))
+            if order.coupon and order.discount_amount > 0:
+                CouponRedemption.objects.get_or_create(
+                    coupon=order.coupon,
+                    order=order,
+                    defaults={
+                        "student": order.student,
+                        "discount_amount": order.discount_amount,
+                        "order_total": order.total_amount,
+                    },
+                )
         for item in order.items.select_related("course").all():
             Enrollment.objects.get_or_create(
                 student=order.student,
@@ -882,6 +948,16 @@ def checkout(request):
                         student=student,
                         course=item.course,
                         defaults={"order_item": item, "active": True},
+                    )
+                if order.coupon and order.discount_amount > 0:
+                    CouponRedemption.objects.get_or_create(
+                        coupon=order.coupon,
+                        order=order,
+                        defaults={
+                            "student": student,
+                            "discount_amount": order.discount_amount,
+                            "order_total": order.total_amount,
+                        },
                     )
     except ValueError as exc:
         return error(str(exc), 409)

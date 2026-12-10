@@ -205,9 +205,11 @@ export function AuthPage({
   return (
     <main className="auth-page">
       <section className="auth-card" aria-labelledby="auth-title">
-        <button className="auth-brand" onClick={() => navigate("/")} aria-label="LearnIsphere home">
-          <img className="brand-logo-image" src="/learnisphere-logo.png" alt="" aria-hidden="true" />
-          <span>Learn<span>Isphere</span></span>
+        <button className="auth-brand" onClick={() => navigate("/")} aria-label="Learnisphere home">
+          <span className="brand-logo-torch" aria-hidden="true">
+            <img className="brand-logo-image" src="/learnisphere-logo.png" alt="" />
+          </span>
+          <span>Learnisphere</span>
         </button>
         <p className="eyebrow">LEARNISPHERE ACCOUNT</p>
         <h1 id="auth-title">{title}</h1>

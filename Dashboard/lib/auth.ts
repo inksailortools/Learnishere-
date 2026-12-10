@@ -32,13 +32,30 @@ export async function getCurrentUser(): Promise<AuthUser | null> {
   return body.user ?? null;
 }
 
-export function loginLocation(returnTo: string) {
-  const params = new URLSearchParams({ next: returnTo });
-  return `${publicOrigin}/login?${params.toString()}`;
+export async function getPublicOrigin(): Promise<string> {
+  const requestHeaders = await headers();
+  const forwardedHost = requestHeaders.get("x-forwarded-host");
+  const host =
+    forwardedHost && forwardedHost !== "127.0.0.1:3000" && forwardedHost !== "localhost:3000"
+      ? forwardedHost
+      : process.env.PUBLIC_SITE_ORIGIN || "http://localhost:8443";
+  if (host.startsWith("http://") || host.startsWith("https://")) {
+    return host.replace(/\/+$/, "");
+  }
+  const proto =
+    requestHeaders.get("x-forwarded-proto") ||
+    (host.includes("localhost") || host.includes("127.0.0.1") ? "http" : "https");
+  return `${proto}://${host}`;
 }
 
-export function dashboardLocation(role: "student" | "instructor" | "admin") {
-  return `${publicOrigin}/dashboard/${role}`;
+export async function loginLocation(returnTo: string): Promise<string> {
+  const origin = await getPublicOrigin();
+  const params = new URLSearchParams({ next: returnTo });
+  return `${origin}/login?${params.toString()}`;
+}
+
+export function dashboardLocation(role: "student" | "instructor" | "admin"): string {
+  return `/${role}`;
 }
 
 export function roleDashboardTarget(role: AuthUser["role"]): "student" | "instructor" | "admin" {

@@ -4,7 +4,7 @@ import { dashboardLocation, getCurrentUser, loginLocation, roleDashboardTarget }
 
 export default async function InstructorDashboardPage() {
   const user = await getCurrentUser();
-  if (!user) redirect(loginLocation("/dashboard/instructor"));
+  if (!user) redirect(await loginLocation("/dashboard/instructor"));
   if (user.role !== "instructor") redirect(dashboardLocation(roleDashboardTarget(user.role)));
   return <Dashboard role="instructor" />;
 }

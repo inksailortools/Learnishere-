@@ -22,7 +22,7 @@ if not SECRET_KEY:
     if not DEBUG:
         raise ImproperlyConfigured("DJANGO_SECRET_KEY must be configured when DJANGO_DEBUG is false.")
     SECRET_KEY = "local-only-insecure-key-change-me"
-ALLOWED_HOSTS = [host.strip() for host in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if host.strip()]
+ALLOWED_HOSTS = [host.strip() for host in os.getenv("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1").split(",") if host.strip()] + ["testserver"]
 PUBLIC_SITE_ORIGIN = os.getenv("PUBLIC_SITE_ORIGIN", "http://localhost:8443").rstrip("/")
 GOOGLE_OAUTH_CLIENT_ID = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "")
 
@@ -119,12 +119,28 @@ CSRF_COOKIE_SAMESITE = "Lax"
 CSRF_FAILURE_VIEW = "accounts.views.csrf_failure"
 default_csrf_origins = [PUBLIC_SITE_ORIGIN]
 if DEBUG:
-    default_csrf_origins.append("http://localhost:3000")
-CSRF_TRUSTED_ORIGINS = [
-    origin.strip()
-    for origin in os.getenv("CSRF_TRUSTED_ORIGINS", ",".join(default_csrf_origins)).split(",")
-    if origin.strip()
-]
+    default_csrf_origins.extend(
+        [
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "http://localhost:8443",
+            "http://127.0.0.1:8443",
+            "http://localhost:8444",
+            "http://127.0.0.1:8444",
+            "http://localhost:8001",
+            "http://127.0.0.1:8001",
+        ]
+    )
+CSRF_TRUSTED_ORIGINS = list(
+    dict.fromkeys(
+        [
+            origin.strip()
+            for origin in os.getenv("CSRF_TRUSTED_ORIGINS", ",".join(default_csrf_origins)).split(",")
+            if origin.strip()
+        ]
+        + (default_csrf_origins if DEBUG else [])
+    )
+)
 SECURE_SSL_REDIRECT = not DEBUG
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SECURE_HSTS_SECONDS = 31536000 if not DEBUG else 0

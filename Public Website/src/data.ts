@@ -82,7 +82,7 @@ export const categories: Category[] = [
   },
 ];
 
-const photos = {
+export const photos = {
   code: "https://images.unsplash.com/photo-1489875347897-49f64b51c1f8?auto=format&fit=crop&w=1200&q=82",
   codeAlt:
     "https://images.unsplash.com/photo-1625838144804-300f3907c110?auto=format&fit=crop&w=1200&q=82",
@@ -386,13 +386,13 @@ export const instructors = [
     name: "Daniel Mercer",
     area: "Web engineering & cloud systems",
     image:
-      "https://images.unsplash.com/photo-1676378385638-135ca6ef4619?auto=format&fit=crop&w=700&q=82",
+      "https://images.unsplash.com/photo-1588178454780-441fa5b99fa5?auto=format&fit=crop&w=900&q=85",
   },
   {
     name: "Leila Hassan",
     area: "Digital strategy & growth",
     image:
-      "https://images.unsplash.com/photo-1683848644087-c3cb69b77d4f?auto=format&fit=crop&w=700&q=82",
+      "https://images.unsplash.com/photo-1609436132311-e4b0c9370469?auto=format&fit=crop&w=900&q=85",
   },
 ];
 

@@ -14,9 +14,5 @@ export async function logout() {
     headers: { "X-CSRFToken": token },
   });
   if (!response.ok) throw new Error("Sign out failed. Please try again.");
-  const publicOrigin =
-    process.env.NODE_ENV === "development"
-      ? "http://localhost:8443"
-      : window.location.origin;
-  window.location.assign(`${publicOrigin}/login`);
+  window.location.assign("/login");
 }

@@ -205,6 +205,230 @@ export const commerceApi = {
       headers: { "Idempotency-Key": idempotencyKey },
       body: JSON.stringify({ coupon_code: couponCode, terms_accepted: true }),
     }),
+  getCourseReviews: (slug: string) =>
+    request<{
+      course: { id: number; title: string; slug: string };
+      statistics: {
+        average_rating: number;
+        total_reviews: number;
+        rating_distribution: Record<string, number>;
+      };
+      results: Array<{
+        id: number;
+        rating: number;
+        title: string;
+        content: string;
+        status: string;
+        is_verified_enrollment: boolean;
+        student_name: string;
+        created_at: string;
+      }>;
+    }>(`courses/${encodeURIComponent(slug)}/reviews/`, { cache: "no-store" }),
+  getStudentReviewStatus: (slug: string) =>
+    request<{
+      is_authenticated: boolean;
+      is_enrolled: boolean;
+      my_review: {
+        id: number;
+        rating: number;
+        title: string;
+        content: string;
+        created_at: string;
+      } | null;
+    }>(`courses/${encodeURIComponent(slug)}/reviews/my/`, { cache: "no-store" }),
+  submitCourseReview: (slug: string, payload: { rating: number; title: string; content: string }) =>
+    request<{ message: string; review: unknown }>(`courses/${encodeURIComponent(slug)}/reviews/submit/`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  reportCourseReview: (reviewId: number, reason: string, description?: string) =>
+    request<{ message: string }>(`reviews/${reviewId}/report/`, {
+      method: "POST",
+      body: JSON.stringify({ reason, description }),
+    }),
+  getPublicSettings: () =>
+    request<{
+      settings: {
+        institute_name: string;
+        website_name: string;
+        logo_url: string;
+        favicon_url: string;
+        primary_email: string;
+        support_email: string;
+        contact_phone: string;
+        address: string;
+        city: string;
+        state: string;
+        country: string;
+        default_currency: string;
+        currency_symbol: string;
+        facebook_url: string;
+        instagram_url: string;
+        linkedin_url: string;
+        youtube_url: string;
+        twitter_x_url: string;
+        whatsapp_number: string;
+        github_url: string;
+        footer_text: string;
+        copyright_text: string;
+        default_seo_title: string;
+        default_seo_description: string;
+        maintenance_mode: boolean;
+        maintenance_message: string;
+        course_reviews_enabled: boolean;
+      };
+    }>("public/settings/", { cache: "no-store" }),
+
+  getWebsiteConfig: () =>
+    request<{
+      website_name: string;
+      institute_name: string;
+      website_description: string;
+      logo_url: string;
+      favicon_url: string;
+      footer_text: string;
+      copyright_text: string;
+      footer_columns: { title: string; links: { label: string; url: string }[] }[];
+      footer_newsletter_enabled: boolean;
+      footer_newsletter_title: string;
+      footer_newsletter_copy: string;
+      legal_links: { label: string; url: string }[];
+      default_seo_title: string;
+      default_seo_description: string;
+      canonical_domain: string;
+      ga4_measurement_id: string;
+      gtm_container_id: string;
+      meta_pixel_id: string;
+      maintenance_mode: boolean;
+      maintenance_message: string;
+      social: Record<string, string>;
+      contact: Record<string, string>;
+    }>("public/website/config/", { cache: "no-store" }),
+
+  getWebsiteHomepage: (preview = false) =>
+    request<{
+      id: string;
+      title: string;
+      preview: boolean;
+      sections: {
+        id: string;
+        type: string;
+        title: string;
+        enabled: boolean;
+        visibility: { desktop: boolean; tablet: boolean; mobile: boolean };
+        design: Record<string, string>;
+        content: Record<string, any>;
+      }[];
+      seo: Record<string, string>;
+      featured_articles: PublicBlogPost[];
+    }>(`public/website/homepage/${preview ? "?preview=1" : ""}`, { cache: "no-store" }),
+
+  getWebsiteMenus: () =>
+    request<{
+      menus: Record<string, { id: string; label: string; url: string; new_tab: boolean; visible: boolean }[]>;
+    }>("public/website/menus/", { cache: "no-store" }),
+
+  getWebsiteAnnouncements: () =>
+    request<{
+      announcements: {
+        id: number;
+        text: string;
+        cta_label: string;
+        cta_url: string;
+        display_type: string;
+        bg_color: string;
+        text_color: string;
+        is_dismissible: boolean;
+      }[];
+    }>("public/website/announcements/", { cache: "no-store" }),
+
+  listBlogPosts: (params?: { q?: string; category?: string; tag?: string; page?: number }) => {
+    const query = new URLSearchParams();
+    if (params?.q) query.set("q", params.q);
+    if (params?.category) query.set("category", params.category);
+    if (params?.tag) query.set("tag", params.tag);
+    if (params?.page) query.set("page", String(params.page));
+    const qs = query.toString();
+    return request<{
+      featured: PublicBlogPost | null;
+      results: PublicBlogPost[];
+      total: number;
+      page: number;
+      pages: number;
+    }>(`blog/${qs ? `?${qs}` : ""}`, { cache: "no-store" });
+  },
+
+  listBlogCategories: () =>
+    request<{
+      results: { id: number; name: string; slug: string; description: string; article_count: number }[];
+    }>("blog/categories/", { cache: "no-store" }),
+
+  getBlogPost: (slug: string, preview = false) =>
+    request<{
+      article: PublicBlogPost;
+      related: PublicBlogPost[];
+      preview: boolean;
+    }>(`blog/${encodeURIComponent(slug)}/${preview ? "?preview=1" : ""}`, { cache: "no-store" }),
+
+  trackBlogEvent: (payload: {
+    event_type: string;
+    slug?: string;
+    category_slug?: string;
+    search_query?: string;
+    engagement_seconds?: number;
+  }) => {
+    void fetch("/api/blog/analytics/track/", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      keepalive: true,
+    }).catch(() => {});
+  },
+};
+
+export type PublicBlogBlock = {
+  id: string;
+  type: "heading" | "paragraph" | "list" | "quote" | "image" | "table" | "code" | "divider" | "video" | "callout";
+  level?: number;
+  text?: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  link_url?: string;
+  link_label?: string;
+  style?: "ordered" | "unordered";
+  items?: string[];
+  citation?: string;
+  url?: string;
+  alt?: string;
+  caption?: string;
+  headers?: string[];
+  rows?: string[][];
+  language?: string;
+  code?: string;
+  tone?: "info" | "tip" | "warning";
+  title?: string;
+};
+
+export type PublicBlogPost = {
+  id: string;
+  title: string;
+  slug: string;
+  excerpt: string;
+  content_json?: PublicBlogBlock[];
+  cover_image_url: string;
+  thumbnail_url?: string;
+  category: { id: number; name: string; slug: string } | null;
+  tags?: { id: number; name: string; slug: string }[];
+  author: { id: number | null; name: string; bio?: string; avatar_url?: string };
+  reading_time_minutes: number;
+  published_at: string | null;
+  seo_title?: string;
+  seo_description?: string;
+  canonical_url?: string;
+  og_title?: string;
+  og_description?: string;
+  og_image_url?: string;
 };
 
 export type PublicBundleCourse = {

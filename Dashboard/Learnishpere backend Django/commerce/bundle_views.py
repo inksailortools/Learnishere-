@@ -26,6 +26,7 @@ from .models import (
     BundlePurchase,
     Category,
     Coupon,
+    CouponRedemption,
     Course,
     CourseBundle,
     Enrollment,
@@ -1027,7 +1028,18 @@ def _bundle_quote_calc(bundle, coupon, student, now=None):
     if subtotal is None or subtotal <= Decimal("0.00"):
         raise ValueError("Bundle pricing is not configured.")
 
-    discount = _coupon_discount(coupon, subtotal, student, now) if coupon else Decimal("0.00")
+    discount = (
+        _coupon_discount(
+            coupon,
+            subtotal,
+            student,
+            now,
+            courses=[bc.course for bc in bundle.bundle_courses.select_related("course").all()],
+            bundle=bundle,
+        )
+        if coupon
+        else Decimal("0.00")
+    )
     try:
         tax_rate = _decimal_setting(settings.COMMERCE_TAX_RATE, "Tax rate")
     except ValueError as exc:
@@ -1281,6 +1293,16 @@ def bundle_checkout(request, slug):
                         student=student,
                         course=item.course,
                         defaults={"order_item": item, "active": True},
+                    )
+                if order.coupon and order.discount_amount > 0:
+                    CouponRedemption.objects.get_or_create(
+                        coupon=order.coupon,
+                        order=order,
+                        defaults={
+                            "student": student,
+                            "discount_amount": order.discount_amount,
+                            "order_total": order.total_amount,
+                        },
                     )
     except ValueError as exc:
         return error(str(exc), 409)

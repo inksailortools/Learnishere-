@@ -9,6 +9,7 @@ import {
   type PublicBundle,
 } from "../lib/commerce";
 import { Icon } from "./SiteIcon";
+import { BundlesHero } from "./EditorialHeroes";
 
 type Navigate = (to: string) => void;
 
@@ -133,6 +134,8 @@ export function HomeBundlesSection({ navigate }: { navigate: Navigate }) {
 
 export function BundlesCataloguePage({ navigate }: { navigate: Navigate }) {
   const [bundles, setBundles] = useState<PublicBundle[]>([]);
+  const [heroBundles, setHeroBundles] = useState<PublicBundle[]>([]);
+  const [heroLoaded, setHeroLoaded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState("");
   const [q, setQ] = useState("");
@@ -141,17 +144,22 @@ export function BundlesCataloguePage({ navigate }: { navigate: Navigate }) {
   useEffect(() => {
     document.title = "Course Bundles | LearnIsphere";
     let active = true;
+    const isDefaultQuery = !q.trim() && sort === "featured";
     setLoading(true);
     commerceApi
       .listBundles({ q: q.trim() || undefined, sort })
       .then((res) => {
-        if (active) setBundles(res.results || []);
+        if (!active) return;
+        setBundles(res.results || []);
+        if (isDefaultQuery) setHeroBundles(res.results || []);
       })
       .catch((e: unknown) => {
         if (active) setErr(e instanceof Error ? e.message : "Could not load bundles.");
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (!active) return;
+        setLoading(false);
+        if (isDefaultQuery) setHeroLoaded(true);
       });
     return () => {
       active = false;
@@ -160,15 +168,15 @@ export function BundlesCataloguePage({ navigate }: { navigate: Navigate }) {
 
   return (
     <main className="inner-page">
-      <section className="page-hero">
-        <span className="eyebrow">Curated Learning Packages</span>
-        <h1>Course Bundles</h1>
-        <p>
-          Save on structured multi-course learning paths crafted to take you from fundamentals to career mastery.
-        </p>
-      </section>
+      <BundlesHero
+        bundles={heroBundles}
+        loaded={heroLoaded}
+        navigate={navigate}
+        listId="bundle-catalogue"
+        pathsId="how-learning-paths-work"
+      />
 
-      <section className="section">
+      <section className="section" id="bundle-catalogue">
         <div className="filter-bar" style={{ display: "flex", flexWrap: "wrap", gap: "12px", marginBottom: "28px" }}>
           <input
             type="search"
@@ -464,7 +472,7 @@ export function BundleCheckoutPage({
     authApi
       .me()
       .then((res) => {
-        if (active) setUser(res.user);
+        if (active) setUser(res);
       })
       .catch((reason: unknown) => {
         if (!active) return;
@@ -504,6 +512,11 @@ export function BundleCheckoutPage({
   const applyCoupon = (e: FormEvent) => {
     e.preventDefault();
     setCouponCode(couponInput.trim().toUpperCase());
+  };
+
+  const removeCoupon = () => {
+    setCouponCode("");
+    setCouponInput("");
   };
 
   const payBundle = async () => {
@@ -582,7 +595,7 @@ export function BundleCheckoutPage({
             <p className="confirmation-subtitle">{orderNotice}</p>
 
             <div className="confirmation-courses">
-              {paidOrder.items.map((item) => (
+              {(paidOrder.items || []).map((item) => (
                 <article className="confirmation-course-item" key={item.course_id}>
                   {item.image && <img src={item.image} alt={item.title} />}
                   <div className="confirmation-course-copy">
@@ -704,9 +717,15 @@ export function BundleCheckoutPage({
                   placeholder="Coupon code"
                   style={{ flex: 1, padding: "8px 12px", borderRadius: 8, border: "1px solid #cbd5e1" }}
                 />
-                <button className="button secondary" type="submit">
-                  Apply
-                </button>
+                {couponCode ? (
+                  <button className="button secondary" type="button" onClick={removeCoupon}>
+                    Remove
+                  </button>
+                ) : (
+                  <button className="button secondary" type="submit">
+                    Apply
+                  </button>
+                )}
               </form>
 
               <dl style={{ display: "grid", gap: 8, margin: "16px 0" }}>

@@ -112,7 +112,11 @@ const emptyLessonDraft: LessonDraft = {
   protected_resource_url: "",
 };
 
-async function csrfToken() {
+async function csrfToken(forceRefresh = false) {
+  if (!forceRefresh && typeof document !== "undefined") {
+    const match = document.cookie.match(/(?:^|;\s*)csrftoken=([^;]+)/);
+    if (match && match[1]) return decodeURIComponent(match[1]);
+  }
   const response = await fetch("/api/auth/csrf/", { credentials: "same-origin" });
   if (!response.ok) throw new Error("Unable to start a secure session.");
   const data = (await response.json()) as { csrfToken?: string };
@@ -121,19 +125,29 @@ async function csrfToken() {
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const headers = new Headers(init?.headers);
-  if (init?.body) {
-    if (!(typeof FormData !== "undefined" && init.body instanceof FormData)) {
+  const method = (init?.method || "GET").toUpperCase();
+  const needsCsrf = Boolean(init?.body) || !["GET", "HEAD", "OPTIONS"].includes(method);
+  const runRequest = async (forceRefreshCsrf: boolean) => {
+    const headers = new Headers(init?.headers);
+    if (init?.body && !(typeof FormData !== "undefined" && init.body instanceof FormData)) {
       headers.set("Content-Type", "application/json");
     }
-    headers.set("X-CSRFToken", await csrfToken());
+    if (needsCsrf) {
+      headers.set("X-CSRFToken", await csrfToken(forceRefreshCsrf));
+    }
+    return fetch(`/api/${path}`, {
+      ...init,
+      headers,
+      credentials: "same-origin",
+    });
+  };
+
+  let response = await runRequest(false);
+  let data = (await response.json().catch(() => ({}))) as T & { detail?: string };
+  if (response.status === 403 && needsCsrf && /csrf/i.test(data.detail || "")) {
+    response = await runRequest(true);
+    data = (await response.json().catch(() => ({}))) as T & { detail?: string };
   }
-  const response = await fetch(`/api/${path}`, {
-    ...init,
-    headers,
-    credentials: "same-origin",
-  });
-  const data = (await response.json().catch(() => ({}))) as T & { detail?: string };
   if (!response.ok) throw new Error(data.detail || "The request could not be completed.");
   return data;
 }

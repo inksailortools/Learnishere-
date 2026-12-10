@@ -37,7 +37,7 @@ export function Experience({ children }: { children: ReactNode }) {
   useEffect(() => {
     const reveal = () => {
       const items = document.querySelectorAll<HTMLElement>(
-        ".section, .page-hero > *, .course-hero > *, .final-cta > *, .course-card",
+        ".section, .page-hero > *, .course-hero > *, .course-card",
       );
       items.forEach((item, index) => {
         if (!item.dataset.reveal) {

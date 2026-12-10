@@ -8,6 +8,10 @@ import { AdminReportsPage } from "./admin-reports";
 import { AdminInstructorsPage } from "./admin-instructors";
 import { AdminBundlesPage } from "./admin-bundles";
 import { AdminCategoriesPage } from "./admin-categories";
+import { AdminCouponsPage } from "./admin-coupons";
+import { AdminReviewsPage } from "./admin-reviews";
+import { AdminRolesPage } from "./admin-roles";
+import { AdminSettingsPage } from "./admin-settings";
 import {
   InstructorAnalyticsPage,
   InstructorCoursesPage,
@@ -40,6 +44,8 @@ import {
   type MuxVideoRecord,
   type S3DocumentRecord,
 } from "./mux-video-manager";
+import { AdminWebsiteCmsPage } from "./admin-website-cms";
+import { AdminBlogCmsPage } from "./admin-blog-cms";
 import {
   Activity,
   Award,
@@ -6230,6 +6236,10 @@ export default function Dashboard({ role }: { role: Role }) {
     else if (active === "Analytics") content = <AdminAnalyticsPage />;
     else if (active === "Students") content = <StudentsPage openStudent={setProfile} />;
     else if (active === "Courses") content = <CoursesPage />;
+    else if (active === "Coupons & Discounts") content = <AdminCouponsPage />;
+    else if (active === "Reviews & Feedback") content = <AdminReviewsPage />;
+    else if (active === "Roles & Permissions") content = <AdminRolesPage />;
+    else if (active === "General Settings") content = <AdminSettingsPage />;
     else if (isCommerceSection(active)) content = <CommerceManager section={active} />;
     else if (active === "Live Classes") content = <AdminLiveClassesSection />;
     else if (active === "Notifications") content = <NotificationsManager />;
@@ -6239,17 +6249,9 @@ export default function Dashboard({ role }: { role: Role }) {
     else if (active === "Course Bundles") content = <AdminBundlesPage />;
     else if (active === "SEO Manager") content = <SeoManagerPage />;
     else if (active === "Certificates") content = <AdminCertificatesPanel />;
-    else if (
-      [
-        "Coupons & Discounts",
-        "Reviews & Feedback",
-        "Blog & Content",
-        "Website Settings",
-        "Roles & Permissions",
-        "General Settings",
-      ].includes(active)
-    )
-      content = <DirectoryManagementPage page={active} />;
+    else if (active === "Website Settings")
+      content = <AdminWebsiteCmsPage onOpenBlogCms={() => navigate("Blog & Content")} />;
+    else if (active === "Blog & Content") content = <AdminBlogCmsPage />;
     else content = <GenericAdmin page={active} />;
   } else if (role === "instructor") {
     if (active === "Overview") content = <InstructorOverview onNavigate={navigate} />;

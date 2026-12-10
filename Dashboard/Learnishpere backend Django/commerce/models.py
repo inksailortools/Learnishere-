@@ -3,7 +3,7 @@ import uuid
 from decimal import Decimal
 
 from django.conf import settings
-from django.core.validators import MinValueValidator
+from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 from django.utils import timezone
 
@@ -331,8 +331,16 @@ class Coupon(models.Model):
     expires_at = models.DateTimeField(null=True, blank=True)
     max_uses = models.PositiveIntegerField(null=True, blank=True)
     max_uses_per_user = models.PositiveIntegerField(null=True, blank=True)
+    min_order_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    max_discount_amount = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    applicable_courses = models.ManyToManyField("Course", blank=True, related_name="applicable_coupons")
+    applicable_bundles = models.ManyToManyField("CourseBundle", blank=True, related_name="applicable_coupons")
+    applicable_categories = models.ManyToManyField("Category", blank=True, related_name="applicable_coupons")
+    new_students_only = models.BooleanField(default=False)
     is_active = models.BooleanField(default=True)
+    is_archived = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
         ordering = ("code",)
@@ -403,6 +411,37 @@ class Order(models.Model):
 
     def __str__(self):
         return f"{self.id} · {self.student.email}"
+
+
+class CouponRedemption(models.Model):
+    coupon = models.ForeignKey(Coupon, related_name="redemptions", on_delete=models.CASCADE)
+    student = models.ForeignKey(settings.AUTH_USER_MODEL, related_name="coupon_redemptions", on_delete=models.PROTECT)
+    order = models.ForeignKey(Order, related_name="coupon_redemptions", on_delete=models.CASCADE)
+    discount_amount = models.DecimalField(max_digits=12, decimal_places=2)
+    order_total = models.DecimalField(max_digits=12, decimal_places=2)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        constraints = [
+            models.UniqueConstraint(fields=("coupon", "order"), name="unique_coupon_order_redemption"),
+        ]
+
+    def __str__(self):
+        return f"{self.coupon.code} -> {self.order_id}"
+
+
+class CouponAuditLog(models.Model):
+    coupon = models.ForeignKey(Coupon, related_name="audit_logs", on_delete=models.CASCADE)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    action = models.CharField(max_length=50)
+    details = models.JSONField(default=dict, blank=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
 
 
 class OrderItem(models.Model):
@@ -1540,3 +1579,673 @@ class BundlePurchase(models.Model):
 
     def __str__(self):
         return f"{self.bundle_name_snapshot} · {self.student.email}"
+
+
+class CourseReview(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending Moderation"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        HIDDEN = "hidden", "Hidden"
+
+    student = models.ForeignKey(settings.AUTH_USER_MODEL, related_name="course_reviews", on_delete=models.CASCADE)
+    course = models.ForeignKey(Course, related_name="reviews", on_delete=models.CASCADE)
+    lesson = models.ForeignKey(CourseLesson, null=True, blank=True, related_name="reviews", on_delete=models.SET_NULL)
+    rating = models.PositiveSmallIntegerField(validators=[MinValueValidator(1), MaxValueValidator(5)])
+    title = models.CharField(max_length=200, blank=True, default="")
+    content = models.TextField(max_length=3000)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.APPROVED)
+    is_verified_enrollment = models.BooleanField(default=True)
+    moderated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        related_name="moderated_reviews",
+        on_delete=models.SET_NULL,
+    )
+    moderated_at = models.DateTimeField(null=True, blank=True)
+    admin_notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        constraints = [
+            models.UniqueConstraint(fields=("student", "course"), name="unique_student_course_review"),
+        ]
+
+    def __str__(self):
+        return f"{self.course.title} - {self.rating}★ by {self.student.email}"
+
+
+class ReviewReport(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        RESOLVED = "resolved", "Resolved"
+        DISMISSED = "dismissed", "Dismissed"
+
+    review = models.ForeignKey(CourseReview, related_name="reports", on_delete=models.CASCADE)
+    reporter = models.ForeignKey(settings.AUTH_USER_MODEL, related_name="submitted_review_reports", on_delete=models.CASCADE)
+    reason = models.CharField(max_length=100)
+    description = models.TextField(blank=True, default="")
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        constraints = [
+            models.UniqueConstraint(fields=("review", "reporter"), name="unique_review_reporter"),
+        ]
+
+    def __str__(self):
+        return f"Report on review #{self.review_id} by {self.reporter.email}"
+
+
+class ReviewAuditLog(models.Model):
+    review = models.ForeignKey(CourseReview, related_name="audit_logs", on_delete=models.CASCADE)
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    action = models.CharField(max_length=50)
+    notes = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+class PlatformSetting(models.Model):
+    # 1. Institute Profile
+    institute_name = models.CharField(max_length=150, default="LearnIsphere")
+    website_name = models.CharField(max_length=150, default="LearnIsphere LMS")
+    logo_url = models.URLField(max_length=500, blank=True, default="")
+    dark_logo_url = models.URLField(max_length=500, blank=True, default="")
+    favicon_url = models.URLField(max_length=500, blank=True, default="")
+    primary_email = models.EmailField(default="contact@learnisphere.com")
+    support_email = models.EmailField(default="support@learnisphere.com")
+    contact_phone = models.CharField(max_length=30, blank=True, default="+91 98765 43210")
+    alternate_phone = models.CharField(max_length=30, blank=True, default="")
+    address = models.CharField(max_length=255, blank=True, default="Knowledge Park")
+    city = models.CharField(max_length=100, blank=True, default="Bengaluru")
+    state = models.CharField(max_length=100, blank=True, default="Karnataka")
+    country = models.CharField(max_length=100, blank=True, default="India")
+    postal_code = models.CharField(max_length=20, blank=True, default="560100")
+    timezone = models.CharField(max_length=50, default="Asia/Kolkata")
+    default_language = models.CharField(max_length=20, default="English")
+    website_description = models.TextField(blank=True, default="Next-generation career-accelerating learning platform.")
+
+    # 2. Branding & Appearance
+    primary_brand_color = models.CharField(max_length=20, default="#2bffff")
+    secondary_brand_color = models.CharField(max_length=20, default="#0a192f")
+    footer_text = models.TextField(blank=True, default="Empowering ambitious learners worldwide with high-impact skills.")
+    copyright_text = models.CharField(max_length=200, default="© 2026 LearnIsphere. All rights reserved.")
+    default_seo_title = models.CharField(max_length=200, default="LearnIsphere – Skills That Move Careers Forward")
+    default_seo_description = models.TextField(blank=True, default="Master in-demand skills in tech, design, AI and data analytics.")
+    og_image_url = models.URLField(max_length=500, blank=True, default="")
+
+    # 3. Payment & Invoicing
+    default_currency = models.CharField(max_length=3, default="INR")
+    currency_symbol = models.CharField(max_length=5, default="₹")
+    tax_enabled = models.BooleanField(default=True)
+    gst_number = models.CharField(max_length=30, blank=True, default="29ABCDE1234F1Z5")
+    business_legal_name = models.CharField(max_length=200, default="LearnIsphere Technologies Pvt. Ltd.")
+    business_address = models.TextField(blank=True, default="Outer Ring Road, Bengaluru, Karnataka 560103")
+    invoice_prefix = models.CharField(max_length=15, default="LSP-INV-")
+    invoice_footer_text = models.TextField(blank=True, default="Thank you for learning with LearnIsphere. For billing inquiries, email billing@learnisphere.com")
+    default_tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal("18.00"))
+
+    # 4. Email & Notifications
+    sender_name = models.CharField(max_length=100, default="LearnIsphere Support")
+    sender_email = models.EmailField(default="no-reply@learnisphere.com")
+    support_email_recipient = models.EmailField(default="support@learnisphere.com")
+    student_welcome_email = models.BooleanField(default=True)
+    course_completion_email = models.BooleanField(default=True)
+    payment_receipt_email = models.BooleanField(default=True)
+    marketing_emails_enabled = models.BooleanField(default=False)
+
+    # 5. Social Media Links
+    facebook_url = models.URLField(blank=True, default="https://facebook.com/learnisphere")
+    instagram_url = models.URLField(blank=True, default="https://instagram.com/learnisphere")
+    linkedin_url = models.URLField(blank=True, default="https://linkedin.com/company/learnisphere")
+    youtube_url = models.URLField(blank=True, default="https://youtube.com/@learnisphere")
+    twitter_x_url = models.URLField(blank=True, default="https://x.com/learnisphere")
+    whatsapp_number = models.CharField(max_length=30, blank=True, default="+919876543210")
+    github_url = models.URLField(blank=True, default="https://github.com/learnisphere")
+
+    # 6. Platform Configuration
+    maintenance_mode = models.BooleanField(default=False)
+    maintenance_message = models.TextField(blank=True, default="LearnIsphere is currently undergoing scheduled maintenance. We will be back online shortly!")
+    student_registration_enabled = models.BooleanField(default=True)
+    instructor_registration_enabled = models.BooleanField(default=True)
+    course_reviews_enabled = models.BooleanField(default=True)
+    public_catalogue_enabled = models.BooleanField(default=True)
+
+    # 7. Website CMS, SEO, Footer & Integrations (extends PlatformSetting without duplicating settings)
+    canonical_domain = models.URLField(max_length=255, blank=True, default="")
+    robots_txt_content = models.TextField(
+        blank=True,
+        default="User-agent: *\nAllow: /\nDisallow: /admin/\nDisallow: /dashboard/\nDisallow: /api/admin/\n",
+    )
+    ga4_measurement_id = models.CharField(max_length=40, blank=True, default="")
+    gtm_container_id = models.CharField(max_length=40, blank=True, default="")
+    meta_pixel_id = models.CharField(max_length=40, blank=True, default="")
+    google_site_verification = models.CharField(max_length=120, blank=True, default="")
+    bing_site_verification = models.CharField(max_length=120, blank=True, default="")
+    custom_head_scripts = models.TextField(blank=True, default="")
+    custom_body_start_scripts = models.TextField(blank=True, default="")
+    custom_body_end_scripts = models.TextField(blank=True, default="")
+    footer_columns = models.JSONField(default=list, blank=True)
+    footer_newsletter_enabled = models.BooleanField(default=True)
+    footer_newsletter_title = models.CharField(max_length=150, blank=True, default="Stay ahead with LearnIsphere")
+    footer_newsletter_copy = models.TextField(blank=True, default="Get weekly guides, new pathways, and cohort updates.")
+    legal_links = models.JSONField(default=list, blank=True)
+    auto_publish_on_approval = models.BooleanField(default=False)
+    website_last_published_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self):
+        return f"{self.institute_name} Settings"
+
+    @classmethod
+    def get_settings(cls):
+        settings_obj, _ = cls.objects.get_or_create(id=1)
+        return settings_obj
+
+
+class SettingsAuditLog(models.Model):
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    section = models.CharField(max_length=50)
+    changes = models.JSONField(default=dict, blank=True)
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+
+
+# ==============================================================================
+# ENTERPRISE WEBSITE CMS, VISUAL BUILDER, MEDIA LIBRARY, BLOG & ANALYTICS
+# ==============================================================================
+
+
+class ContentMedia(models.Model):
+    class Category(models.TextChoices):
+        HOMEPAGE = "homepage", "Homepage Images"
+        ARTICLE_COVER = "article_cover", "Article Covers"
+        ARTICLE_INLINE = "article_inline", "Article Inline Images"
+        CATEGORY = "category", "Category Images"
+        LOGO = "logo", "Logos"
+        ICON = "icon", "Icons"
+        GENERAL = "general", "General Assets"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    title = models.CharField(max_length=200, blank=True, default="")
+    filename = models.CharField(max_length=255)
+    storage_key = models.CharField(max_length=500, unique=True)
+    file_url = models.CharField(max_length=500)
+    webp_url = models.CharField(max_length=500, blank=True, default="")
+    category = models.CharField(max_length=32, choices=Category.choices, default=Category.GENERAL, db_index=True)
+    mime_type = models.CharField(max_length=100)
+    size_bytes = models.PositiveIntegerField(default=0)
+    width = models.PositiveIntegerField(default=0)
+    height = models.PositiveIntegerField(default=0)
+    alt_text = models.CharField(max_length=255, blank=True, default="")
+    is_public = models.BooleanField(default=True, db_index=True)
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="uploaded_cms_media",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=["category", "-created_at"]),
+        ]
+
+    def __str__(self):
+        return self.title or self.filename
+
+
+class MediaUsage(models.Model):
+    media = models.ForeignKey(ContentMedia, on_delete=models.CASCADE, related_name="usages")
+    entity_type = models.CharField(max_length=40, db_index=True)
+    entity_id = models.CharField(max_length=100, db_index=True)
+    entity_label = models.CharField(max_length=220, blank=True, default="")
+    field_name = models.CharField(max_length=80, default="image")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = (("media", "entity_type", "entity_id", "field_name"),)
+        indexes = [
+            models.Index(fields=["entity_type", "entity_id"]),
+        ]
+
+
+class ContentPublicationState(models.TextChoices):
+    DRAFT = "draft", "Draft"
+    IN_REVIEW = "in_review", "In Review"
+    APPROVED = "approved", "Approved"
+    PUBLISHED = "published", "Published"
+    SCHEDULED = "scheduled", "Scheduled"
+    REJECTED = "rejected", "Rejected"
+    ARCHIVED = "archived", "Archived"
+
+
+class ContentRevision(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    entity_type = models.CharField(max_length=40, db_index=True)
+    entity_id = models.CharField(max_length=100, db_index=True)
+    revision_number = models.PositiveIntegerField(default=1)
+    snapshot = models.JSONField(default=dict)
+    publication_state = models.CharField(max_length=24, default="published", db_index=True)
+    change_summary = models.CharField(max_length=255, blank=True, default="")
+    changed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="cms_revisions",
+    )
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ("-revision_number", "-created_at")
+        unique_together = (("entity_type", "entity_id", "revision_number"),)
+        indexes = [
+            models.Index(fields=["entity_type", "entity_id", "-revision_number"]),
+        ]
+
+
+class EditorialReview(models.Model):
+    class Action(models.TextChoices):
+        SUBMITTED = "submitted", "Submitted for Review"
+        COMMENT = "comment", "Reviewer Comment"
+        CHANGES_REQUESTED = "changes_requested", "Changes Requested"
+        APPROVED = "approved", "Approved"
+        REJECTED = "rejected", "Rejected"
+        PUBLISHED = "published", "Published"
+        SCHEDULED = "scheduled", "Scheduled"
+        UNPUBLISHED = "unpublished", "Unpublished"
+        ARCHIVED = "archived", "Archived"
+        ROLLBACK = "rollback", "Rolled Back"
+
+    entity_type = models.CharField(max_length=40, db_index=True)
+    entity_id = models.CharField(max_length=100, db_index=True)
+    reviewer = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="editorial_reviews",
+    )
+    action = models.CharField(max_length=32, choices=Action.choices)
+    comment = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=["entity_type", "entity_id", "-created_at"]),
+        ]
+
+
+class ScheduledPublication(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        PROCESSING = "processing", "Processing"
+        COMPLETED = "completed", "Completed"
+        FAILED = "failed", "Failed"
+        CANCELLED = "cancelled", "Cancelled"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    entity_type = models.CharField(max_length=40, db_index=True)
+    entity_id = models.CharField(max_length=100, db_index=True)
+    entity_title = models.CharField(max_length=220, blank=True, default="")
+    scheduled_for = models.DateTimeField(db_index=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING, db_index=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    last_error = models.TextField(blank=True, default="")
+    executed_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="scheduled_cms_jobs",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("scheduled_for",)
+        indexes = [
+            models.Index(fields=["status", "scheduled_for"]),
+            models.Index(fields=["entity_type", "entity_id"]),
+        ]
+
+
+class WebsitePage(models.Model):
+    class PageType(models.TextChoices):
+        HOMEPAGE = "homepage", "Homepage"
+        STANDARD = "standard", "Standard Page"
+        LANDING = "landing", "Landing Page"
+        LEGAL = "legal", "Legal Page"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    title = models.CharField(max_length=200)
+    slug = models.SlugField(max_length=160, unique=True, db_index=True)
+    page_type = models.CharField(max_length=20, choices=PageType.choices, default=PageType.STANDARD, db_index=True)
+    excerpt = models.TextField(blank=True, default="")
+    featured_image = models.ForeignKey(
+        ContentMedia,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="featured_on_pages",
+    )
+    featured_image_url = models.CharField(max_length=500, blank=True, default="")
+    draft_sections = models.JSONField(default=list, blank=True)
+    published_sections = models.JSONField(default=list, blank=True)
+    status = models.CharField(
+        max_length=24,
+        choices=ContentPublicationState.choices,
+        default=ContentPublicationState.DRAFT,
+        db_index=True,
+    )
+    scheduled_for = models.DateTimeField(null=True, blank=True)
+    published_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    seo_title = models.CharField(max_length=200, blank=True, default="")
+    seo_description = models.TextField(blank=True, default="")
+    canonical_url = models.CharField(max_length=500, blank=True, default="")
+    og_title = models.CharField(max_length=200, blank=True, default="")
+    og_description = models.TextField(blank=True, default="")
+    og_image_url = models.CharField(max_length=500, blank=True, default="")
+    robots_index = models.BooleanField(default=True)
+    robots_follow = models.BooleanField(default=True)
+    author = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="authored_website_pages",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_website_pages",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("page_type", "title")
+
+    def __str__(self):
+        return f"{self.title} (/{self.slug})"
+
+
+class NavigationMenu(models.Model):
+    class Location(models.TextChoices):
+        HEADER = "header", "Header Navigation"
+        FOOTER = "footer", "Footer Navigation"
+        CUSTOM = "custom", "Custom Menu"
+
+    name = models.CharField(max_length=120)
+    slug = models.SlugField(max_length=120, unique=True)
+    location = models.CharField(max_length=20, choices=Location.choices, default=Location.HEADER, db_index=True)
+    draft_items = models.JSONField(default=list, blank=True)
+    published_items = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_nav_menus",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("location", "name")
+
+    def __str__(self):
+        return f"{self.name} ({self.location})"
+
+
+class WebsiteAnnouncement(models.Model):
+    class DisplayType(models.TextChoices):
+        BAR = "bar", "Top Bar"
+        BANNER = "banner", "Hero Banner"
+        PILL = "pill", "Floating Pill"
+
+    text = models.CharField(max_length=280)
+    cta_label = models.CharField(max_length=80, blank=True, default="")
+    cta_url = models.CharField(max_length=500, blank=True, default="")
+    display_type = models.CharField(max_length=20, choices=DisplayType.choices, default=DisplayType.BAR)
+    priority = models.IntegerField(default=0, db_index=True)
+    bg_color = models.CharField(max_length=32, blank=True, default="#14131c")
+    text_color = models.CharField(max_length=32, blank=True, default="#ffffff")
+    is_dismissible = models.BooleanField(default=True)
+    is_active = models.BooleanField(default=True, db_index=True)
+    status = models.CharField(
+        max_length=24,
+        choices=ContentPublicationState.choices,
+        default=ContentPublicationState.PUBLISHED,
+        db_index=True,
+    )
+    start_at = models.DateTimeField(null=True, blank=True)
+    end_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="created_announcements",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-priority", "-created_at")
+
+    def __str__(self):
+        return self.text[:60]
+
+
+class BlogCategory(models.Model):
+    name = models.CharField(max_length=120, unique=True)
+    slug = models.SlugField(max_length=140, unique=True)
+    description = models.TextField(blank=True, default="")
+    image_url = models.CharField(max_length=500, blank=True, default="")
+    display_order = models.PositiveIntegerField(default=0)
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("display_order", "name")
+
+    def __str__(self):
+        return self.name
+
+
+class BlogTag(models.Model):
+    name = models.CharField(max_length=80, unique=True)
+    slug = models.SlugField(max_length=100, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ("name",)
+
+    def __str__(self):
+        return self.name
+
+
+class BlogPost(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    title = models.CharField(max_length=240)
+    slug = models.SlugField(max_length=200, unique=True, db_index=True)
+    excerpt = models.TextField(blank=True, default="")
+    content_json = models.JSONField(default=list, blank=True)
+    cover_image = models.ForeignKey(
+        ContentMedia,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="cover_for_posts",
+    )
+    cover_image_url = models.CharField(max_length=500, blank=True, default="")
+    thumbnail_url = models.CharField(max_length=500, blank=True, default="")
+    author = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="blog_posts",
+    )
+    category = models.ForeignKey(
+        BlogCategory,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="posts",
+    )
+    tags = models.ManyToManyField(BlogTag, blank=True, related_name="posts")
+    status = models.CharField(
+        max_length=24,
+        choices=ContentPublicationState.choices,
+        default=ContentPublicationState.DRAFT,
+        db_index=True,
+    )
+    is_featured = models.BooleanField(default=False, db_index=True)
+    reading_time_minutes = models.PositiveSmallIntegerField(default=1)
+    published_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    scheduled_for = models.DateTimeField(null=True, blank=True)
+    seo_title = models.CharField(max_length=200, blank=True, default="")
+    seo_description = models.TextField(blank=True, default="")
+    canonical_url = models.CharField(max_length=500, blank=True, default="")
+    og_title = models.CharField(max_length=200, blank=True, default="")
+    og_description = models.TextField(blank=True, default="")
+    og_image_url = models.CharField(max_length=500, blank=True, default="")
+    robots_index = models.BooleanField(default=True)
+    robots_follow = models.BooleanField(default=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="created_blog_posts",
+    )
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="updated_blog_posts",
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ("-published_at", "-created_at")
+        indexes = [
+            models.Index(fields=["status", "-published_at"]),
+            models.Index(fields=["category", "status"]),
+            models.Index(fields=["is_featured", "status"]),
+        ]
+
+    def __str__(self):
+        return self.title
+
+
+class ContentAnalyticsEvent(models.Model):
+    class EventType(models.TextChoices):
+        ARTICLE_VIEW = "article_view", "Article View"
+        ARTICLE_ENGAGEMENT = "article_engagement", "Article Engagement"
+        RELATED_CLICK = "related_click", "Related Article Click"
+        CATEGORY_CLICK = "category_click", "Category Click"
+        RESOURCE_SEARCH = "resource_search", "Resource Search"
+        NEWSLETTER_CLICK = "newsletter_click", "Newsletter CTA Click"
+
+    event_type = models.CharField(max_length=32, choices=EventType.choices, db_index=True)
+    post = models.ForeignKey(
+        BlogPost,
+        null=True,
+        blank=True,
+        on_delete=models.CASCADE,
+        related_name="analytics_events",
+    )
+    category = models.ForeignKey(
+        BlogCategory,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="analytics_events",
+    )
+    visitor_hash = models.CharField(max_length=64, db_index=True)
+    search_query = models.CharField(max_length=160, blank=True, default="")
+    referrer = models.CharField(max_length=300, blank=True, default="")
+    engagement_seconds = models.PositiveIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=["event_type", "-created_at"]),
+            models.Index(fields=["post", "event_type", "-created_at"]),
+        ]
+
+
+
+
+class ContactEnquiry(models.Model):
+    class Category(models.TextChoices):
+        LEARNING_GUIDANCE = "learning_guidance", "Learning Guidance"
+        LEARNER_SUPPORT = "learner_support", "Learner Support"
+        BUSINESS_PARTNERSHIPS = "business_partnerships", "Business & Partnerships"
+        GENERAL_ENQUIRY = "general_enquiry", "General Enquiry"
+
+    class Status(models.TextChoices):
+        NEW = "new", "New"
+        IN_REVIEW = "in_review", "In Review"
+        RESPONDED = "responded", "Responded"
+        CLOSED = "closed", "Closed"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    reference_code = models.CharField(max_length=24, unique=True, db_index=True)
+    category = models.CharField(max_length=32, choices=Category.choices, db_index=True)
+    full_name = models.CharField(max_length=140)
+    email = models.EmailField(max_length=200, db_index=True)
+    phone = models.CharField(max_length=40, blank=True, default="")
+    area_of_interest = models.CharField(max_length=140, blank=True, default="")
+    preferred_course = models.CharField(max_length=200, blank=True, default="")
+    learning_objective = models.CharField(max_length=200, blank=True, default="")
+    support_topic = models.CharField(max_length=140, blank=True, default="")
+    account_reference = models.CharField(max_length=140, blank=True, default="")
+    organisation_name = models.CharField(max_length=180, blank=True, default="")
+    partnership_type = models.CharField(max_length=140, blank=True, default="")
+    subject = models.CharField(max_length=200, blank=True, default="")
+    message = models.TextField(max_length=4000)
+    privacy_acknowledged = models.BooleanField(default=False)
+    marketing_consent = models.BooleanField(default=False)
+    ip_hash = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.NEW, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        ordering = ("-created_at",)
+        indexes = [
+            models.Index(fields=["category", "-created_at"]),
+            models.Index(fields=["status", "-created_at"]),
+        ]
+
+    def __str__(self):
+        return f"{self.reference_code} ({self.category})"

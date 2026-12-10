@@ -1,6 +1,20 @@
 from django.urls import path
 
-from . import admin_analytics_views, bundle_views, category_views, instructor_views, live_views, notification_views, views
+from accounts import role_views
+from . import (
+    admin_analytics_views,
+    bundle_views,
+    category_views,
+    cms_blog_media_views,
+    cms_website_views,
+    coupon_views,
+    instructor_views,
+    live_views,
+    notification_views,
+    review_views,
+    settings_views,
+    views,
+)
 from .reports import views as report_views
 
 urlpatterns = [
@@ -48,7 +62,34 @@ urlpatterns = [
     path("admin/s3/presign-upload/", views.admin_s3_presign_upload, name="admin-s3-presign-upload"),
     path("admin/s3/documents/<uuid:document_id>/", views.admin_s3_document_detail, name="admin-s3-document-detail"),
     path("admin/s3/documents/<uuid:document_id>/access/", views.admin_s3_document_access, name="admin-s3-document-access"),
-    path("admin/coupons/", views.admin_coupon_list, name="admin-coupon-list"),
+    # Coupons & Discounts
+    path("admin/coupons/", coupon_views.admin_coupon_list, name="admin-coupon-list"),
+    path("admin/coupons/analytics/", coupon_views.admin_coupon_analytics, name="admin-coupon-analytics"),
+    path("admin/coupons/<int:coupon_id>/", coupon_views.admin_coupon_detail, name="admin-coupon-detail"),
+
+    # Reviews & Feedback (Public, Student, Admin)
+    path("courses/<slug:slug>/reviews/", review_views.course_reviews_list, name="course-reviews-list"),
+    path("courses/<slug:slug>/reviews/my/", review_views.student_course_review_status, name="student-course-review-status"),
+    path("courses/<slug:slug>/reviews/submit/", review_views.submit_course_review, name="course-review-submit"),
+    path("reviews/<int:review_id>/report/", review_views.report_course_review, name="course-review-report"),
+    path("admin/reviews/", review_views.admin_reviews_list, name="admin-reviews-list"),
+    path("admin/reviews/<int:review_id>/", review_views.admin_review_detail, name="admin-review-detail"),
+    path("admin/reviews/<int:review_id>/moderate/", review_views.admin_review_moderate, name="admin-review-moderate"),
+    path("admin/reviews/<int:review_id>/delete/", review_views.admin_review_delete, name="admin-review-delete"),
+    path("admin/reviews/reports/<int:report_id>/resolve/", review_views.admin_report_resolve, name="admin-report-resolve"),
+
+    # Platform Settings (Public, Admin)
+    path("public/settings/", settings_views.public_settings, name="public-settings"),
+    path("admin/settings/", settings_views.admin_settings_get, name="admin-settings-get"),
+    path("admin/settings/upload-asset/", settings_views.admin_settings_upload_asset, name="admin-settings-upload-asset"),
+    path("admin/settings/<str:section>/", settings_views.admin_settings_patch, name="admin-settings-patch"),
+
+    # Roles & Permissions (Admin)
+    path("admin/roles/permissions/", role_views.admin_permissions_registry, name="admin-permissions-registry"),
+    path("admin/roles/", role_views.admin_roles_list, name="admin-roles-list"),
+    path("admin/roles/<int:role_id>/", role_views.admin_role_detail, name="admin-role-detail"),
+    path("admin/roles/<int:role_id>/duplicate/", role_views.admin_role_duplicate, name="admin-role-duplicate"),
+    path("admin/users/<int:user_id>/assign-role/", role_views.admin_user_assign_role, name="admin-user-assign-role"),
     path("admin/orders/", views.admin_order_list, name="admin-order-list"),
     path("admin/orders/<uuid:order_id>/refunds/", views.admin_refund, name="admin-order-refund"),
     path("admin/enrollments/", views.admin_enrollment_list, name="admin-enrollment-list"),
@@ -162,4 +203,78 @@ urlpatterns = [
     path("live-classes/sessions/<int:session_id>/calendar.ics", live_views.student_live_session_calendar_ics, name="live-session-calendar-ics"),
     path("live-classes/sessions/<int:session_id>/recording-playback/", live_views.student_live_recording_playback, name="live-session-recording-playback"),
     path("live-classes/webhooks/livekit/", live_views.livekit_webhook, name="livekit-webhook"),
+
+    # ==========================================================================
+    # ENTERPRISE WEBSITE CMS, VISUAL BUILDER, BLOG, MEDIA, SEO & ANALYTICS
+    # ==========================================================================
+    # Public Website CMS & SEO
+    path("public/contact/", cms_website_views.public_contact_submit, name="public-contact-submit"),
+    path("public/website/config/", cms_website_views.public_website_config, name="public-website-config"),
+    path("public/website/homepage/", cms_website_views.public_website_homepage, name="public-website-homepage"),
+    path("public/website/menus/", cms_website_views.public_website_menus, name="public-website-menus"),
+    path("public/website/announcements/", cms_website_views.public_website_announcements, name="public-website-announcements"),
+    path("public/website/pages/<slug:slug>/", cms_website_views.public_website_page_detail, name="public-website-page-detail"),
+    path("public/sitemap.xml", cms_website_views.public_sitemap_xml, name="public-sitemap-xml"),
+    path("public/robots.txt", cms_website_views.public_robots_txt, name="public-robots-txt"),
+
+    # Admin Website CMS
+    path("admin/website/overview/", cms_website_views.admin_website_overview, name="admin-website-overview"),
+    path("admin/website/settings/", cms_website_views.admin_website_settings, name="admin-website-settings"),
+    path("admin/website/homepage/", cms_website_views.admin_website_homepage, name="admin-website-homepage"),
+    path("admin/website/publish/", cms_website_views.admin_website_publish, name="admin-website-publish"),
+    path("admin/website/revisions/", cms_website_views.admin_website_revisions, name="admin-website-revisions"),
+    path("admin/website/revisions/<uuid:rev_id>/restore/", cms_website_views.admin_website_revision_restore, name="admin-website-revision-restore"),
+
+    # Admin Website Pages
+    path("admin/pages/", cms_website_views.admin_pages_list, name="admin-pages-list"),
+    path("admin/pages/<uuid:page_id>/", cms_website_views.admin_page_detail, name="admin-page-detail"),
+    path("admin/pages/<uuid:page_id>/submit-review/", cms_website_views.admin_page_submit_review, name="admin-page-submit-review"),
+    path("admin/pages/<uuid:page_id>/publish/", cms_website_views.admin_page_publish, name="admin-page-publish"),
+    path("admin/pages/<uuid:page_id>/schedule/", cms_website_views.admin_page_schedule, name="admin-page-schedule"),
+
+    # Admin Navigation & Announcements
+    path("admin/website/menus/", cms_website_views.admin_menus_list, name="admin-menus-list"),
+    path("admin/website/menus/<int:menu_id>/", cms_website_views.admin_menu_detail, name="admin-menu-detail"),
+    path("admin/website/menus/<int:menu_id>/publish/", cms_website_views.admin_menu_publish, name="admin-menu-publish"),
+    path("admin/website/announcements/", cms_website_views.admin_announcements_list, name="admin-announcements-list"),
+    path("admin/website/announcements/<int:ann_id>/", cms_website_views.admin_announcement_detail, name="admin-announcement-detail"),
+
+    # Scheduled Publishing & SEO Audit
+    path("admin/cms/scheduled/", cms_website_views.admin_scheduled_jobs, name="admin-cms-scheduled"),
+    path("admin/cms/scheduled/run-due/", cms_website_views.admin_scheduled_run_due, name="admin-cms-scheduled-run-due"),
+    path("admin/cms/scheduled/<uuid:job_id>/cancel/", cms_website_views.admin_scheduled_cancel, name="admin-cms-scheduled-cancel"),
+    path("admin/cms/seo/", cms_website_views.admin_cms_seo_audit, name="admin-cms-seo-audit"),
+
+    # Public Blog & Content Analytics Tracking
+    path("blog/", cms_blog_media_views.public_blog_list, name="public-blog-list"),
+    path("blog/categories/", cms_blog_media_views.public_blog_categories, name="public-blog-categories"),
+    path("blog/tags/", cms_blog_media_views.public_blog_tags, name="public-blog-tags"),
+    path("blog/analytics/track/", cms_blog_media_views.public_blog_track_event, name="public-blog-track"),
+    path("blog/<slug:slug>/", cms_blog_media_views.public_blog_detail, name="public-blog-detail"),
+
+    # Admin Blog & Editorial Workflow
+    path("admin/blog/", cms_blog_media_views.admin_blog_list, name="admin-blog-list"),
+    path("admin/blog/categories/", cms_blog_media_views.admin_blog_categories_list, name="admin-blog-categories-list"),
+    path("admin/blog/categories/<int:cat_id>/", cms_blog_media_views.admin_blog_category_detail, name="admin-blog-category-detail"),
+    path("admin/blog/tags/", cms_blog_media_views.admin_blog_tags_list, name="admin-blog-tags-list"),
+    path("admin/blog/tags/<int:tag_id>/", cms_blog_media_views.admin_blog_tag_detail, name="admin-blog-tag-detail"),
+    path("admin/blog/<uuid:post_id>/", cms_blog_media_views.admin_blog_detail, name="admin-blog-detail"),
+    path("admin/blog/<uuid:post_id>/submit-review/", cms_blog_media_views.admin_blog_submit_review, name="admin-blog-submit-review"),
+    path("admin/blog/<uuid:post_id>/approve/", cms_blog_media_views.admin_blog_approve, name="admin-blog-approve"),
+    path("admin/blog/<uuid:post_id>/publish/", cms_blog_media_views.admin_blog_publish, name="admin-blog-publish"),
+    path("admin/blog/<uuid:post_id>/schedule/", cms_blog_media_views.admin_blog_schedule, name="admin-blog-schedule"),
+    path("admin/blog/<uuid:post_id>/archive/", cms_blog_media_views.admin_blog_archive, name="admin-blog-archive"),
+    path("admin/blog/<uuid:post_id>/revisions/", cms_blog_media_views.admin_blog_revisions, name="admin-blog-revisions"),
+    path("admin/blog/<uuid:post_id>/revisions/<uuid:revision_id>/restore/", cms_blog_media_views.admin_blog_revision_restore, name="admin-blog-revision-restore"),
+
+    # Centralized Media Library
+    path("admin/media/", cms_blog_media_views.admin_media_list, name="admin-media-list"),
+    path("admin/media/upload/", cms_blog_media_views.admin_media_upload, name="admin-media-upload"),
+    path("admin/media/<uuid:media_id>/", cms_blog_media_views.admin_media_detail, name="admin-media-detail"),
+
+    # Content Analytics
+    path("admin/cms/analytics/overview/", cms_blog_media_views.admin_cms_analytics_overview, name="admin-cms-analytics-overview"),
+    path("admin/cms/analytics/articles/", cms_blog_media_views.admin_cms_analytics_articles, name="admin-cms-analytics-articles"),
+    path("admin/cms/analytics/categories/", cms_blog_media_views.admin_cms_analytics_categories, name="admin-cms-analytics-categories"),
+    path("admin/cms/analytics/timeline/", cms_blog_media_views.admin_cms_analytics_timeline, name="admin-cms-analytics-timeline"),
 ]
