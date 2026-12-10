@@ -416,7 +416,9 @@ export function HomeToolkitExplorer({
                 className={`hm-toolkit-tab ${selected ? "is-active" : ""}`}
                 onClick={() => setActiveId(disc.id)}
               >
-                {disc.label}
+                <span className="cb-roll-title">
+                  <span data-text={disc.label}>{disc.label}</span>
+                </span>
               </button>
             );
           })}
@@ -499,7 +501,9 @@ export function HomeToolkitExplorer({
               <div className="hm-toolkit-cta-box">
                 <span>Not sure where to start in {activeDiscipline.label}?</span>
                 <button type="button" className="hm-btn-ghost" onClick={onOpenNavigator}>
-                  Open Learning Navigator →
+                  <span className="cb-roll-title">
+                    <span data-text="Open Learning Navigator →">Open Learning Navigator →</span>
+                  </span>
                 </button>
               </div>
             </div>

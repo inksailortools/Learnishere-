@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { motion } from "motion/react";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { motion, useReducedMotion } from "motion/react";
 import { formatCoursePrice, type CommerceCourse } from "../lib/commerce";
 import { faqs, instructors } from "../data";
 import { Icon } from "./SiteIcon";
@@ -12,6 +12,106 @@ export function MesaHero({
   navigate: Navigate;
 }) {
   const [videoOpen, setVideoOpen] = useState(false);
+  const reduceMotion = useReducedMotion();
+  const videoCardRef = useRef<HTMLDivElement | null>(null);
+  const playBtnRef = useRef<HTMLSpanElement | null>(null);
+  const playIconRef = useRef<HTMLSpanElement | null>(null);
+  const motionRef = useRef({
+    targetX: 0,
+    targetY: 0,
+    posX: 0,
+    posY: 0,
+    hovering: false,
+    pressed: false,
+    rafId: 0,
+    lastTime: 0,
+  });
+
+  useEffect(() => {
+    const state = motionRef.current;
+    return () => {
+      if (state.rafId) cancelAnimationFrame(state.rafId);
+    };
+  }, []);
+
+  const scheduleFrame = () => {
+    const state = motionRef.current;
+    if (state.rafId) return;
+    state.lastTime = performance.now();
+
+    const tick = (now: number) => {
+      const dt = Math.min((now - state.lastTime) / 1000, 0.05);
+      state.lastTime = now;
+
+      const factor = 1 - Math.exp(-9.5 * dt);
+      state.posX += (state.targetX - state.posX) * factor;
+      state.posY += (state.targetY - state.posY) * factor;
+
+      const dx = state.targetX - state.posX;
+      const dy = state.targetY - state.posY;
+      const dist = Math.hypot(dx, dy);
+
+      const baseScale = state.pressed ? 0.9 : state.hovering ? 1.1 : 1;
+      const stretch = Math.min(dist * 0.001, 0.14) * 1.5;
+      const angle = dist > 0.5 ? (Math.atan2(dy, dx) * 180) / Math.PI : 0;
+
+      if (playBtnRef.current) {
+        playBtnRef.current.style.transform = `translate3d(${state.posX.toFixed(2)}px, ${state.posY.toFixed(2)}px, 0) rotate(${angle.toFixed(2)}deg) scale(${(baseScale * (1 + stretch)).toFixed(4)}, ${(baseScale * (1 - stretch)).toFixed(4)})`;
+      }
+      if (playIconRef.current) {
+        playIconRef.current.style.transform = `rotate(${(-angle).toFixed(2)}deg)`;
+      }
+
+      if (dist > 0.15 || state.hovering) {
+        state.rafId = requestAnimationFrame(tick);
+      } else {
+        state.posX = state.targetX;
+        state.posY = state.targetY;
+        if (playBtnRef.current) {
+          playBtnRef.current.style.transform = `translate3d(0px, 0px, 0) scale(${baseScale})`;
+        }
+        if (playIconRef.current) {
+          playIconRef.current.style.transform = "rotate(0deg)";
+        }
+        state.rafId = 0;
+      }
+    };
+
+    state.rafId = requestAnimationFrame(tick);
+  };
+
+  const handleVideoPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (reduceMotion || e.pointerType === "touch" || !videoCardRef.current) return;
+    const rect = videoCardRef.current.getBoundingClientRect();
+    const pad = 44;
+    const maxX = Math.max(0, rect.width / 2 - pad);
+    const maxY = Math.max(0, rect.height / 2 - pad);
+    const rawX = e.clientX - (rect.left + rect.width / 2);
+    const rawY = e.clientY - (rect.top + rect.height / 2);
+    motionRef.current.targetX = Math.max(-maxX, Math.min(maxX, rawX));
+    motionRef.current.targetY = Math.max(-maxY, Math.min(maxY, rawY));
+    motionRef.current.hovering = true;
+    scheduleFrame();
+  };
+
+  const handleVideoPointerLeave = () => {
+    motionRef.current.targetX = 0;
+    motionRef.current.targetY = 0;
+    motionRef.current.hovering = false;
+    motionRef.current.pressed = false;
+    scheduleFrame();
+  };
+
+  const handleVideoPointerDown = () => {
+    if (reduceMotion) return;
+    motionRef.current.pressed = true;
+    scheduleFrame();
+  };
+
+  const handleVideoPointerUp = () => {
+    motionRef.current.pressed = false;
+    scheduleFrame();
+  };
 
   return (
     <section
@@ -79,9 +179,12 @@ export function MesaHero({
             <button
               type="button"
               onClick={() => navigate("/courses")}
-              className="mesa-btn-lime"
+              className="ed-btn-primary"
             >
-              KNOW MORE <Icon name="arrow" size={16} />
+              <span>KNOW MORE</span>
+              <span className="ed-btn-primary__icon" aria-hidden="true">
+                <Icon name="arrow" size={16} />
+              </span>
             </button>
           </div>
 
@@ -123,11 +226,16 @@ export function MesaHero({
           className="relative"
         >
           <div
+            ref={videoCardRef}
             onClick={() => setVideoOpen(true)}
-            className="group relative cursor-pointer overflow-hidden rounded-[26px] border border-[#6ed190]/25 bg-[#0f211e] shadow-[0_30px_80px_rgba(0,0,0,0.55)] aspect-[16/10]"
+            onPointerMove={handleVideoPointerMove}
+            onPointerLeave={handleVideoPointerLeave}
+            onPointerDown={handleVideoPointerDown}
+            onPointerUp={handleVideoPointerUp}
+            className="group relative cursor-pointer overflow-hidden rounded-[26px] border border-[#6ed190]/25 bg-[#0f211e] shadow-[0_30px_80px_rgba(0,0,0,0.55)] aspect-[16/10] transition-transform duration-[1100ms] ease-[cubic-bezier(0.16,1,0.3,1)] hover:scale-[0.985]"
           >
             <video
-              className="h-full w-full object-cover opacity-80 group-hover:scale-[1.03] transition-transform duration-500"
+              className="h-full w-full object-cover opacity-80 group-hover:scale-[1.05] transition-transform duration-[1100ms] ease-[cubic-bezier(0.16,1,0.3,1)]"
               src="https://assets.mixkit.co/videos/23043/23043-720.mp4"
               autoPlay
               loop
@@ -138,7 +246,7 @@ export function MesaHero({
             <div className="absolute inset-0 bg-gradient-to-t from-[#081414]/90 via-[#081414]/35 to-transparent" />
 
             {/* Overlay text matching Mesa */}
-            <div className="absolute left-6 right-6 bottom-6 flex items-end justify-between gap-4">
+            <div className="absolute left-6 right-6 bottom-6 flex items-end justify-between gap-4 pointer-events-none">
               <div className="space-y-3">
                 <p className="text-xl sm:text-2xl lg:text-3xl font-bold text-white leading-tight max-w-sm">
                   The world needs{" "}
@@ -155,10 +263,15 @@ export function MesaHero({
               </div>
             </div>
 
-            {/* Centered Play Button */}
-            <div className="absolute inset-0 flex items-center justify-center">
-              <span className="grid h-16 w-16 place-items-center rounded-full bg-white text-[#081414] shadow-2xl group-hover:scale-110 transition-transform">
-                <Icon name="play" size={24} />
+            {/* Cursor-Following Play Button (centered at rest, glides to pointer inside frame) */}
+            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+              <span
+                ref={playBtnRef}
+                className="grid h-[70px] w-[70px] place-items-center rounded-full bg-white text-[#081414] shadow-2xl will-change-transform"
+              >
+                <span ref={playIconRef} className="grid place-items-center will-change-transform">
+                  <Icon name="play" size={24} />
+                </span>
               </span>
             </div>
           </div>

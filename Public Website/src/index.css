@@ -5140,12 +5140,15 @@ body::before {
 }
 
 .mesa-btn-outline {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 10px;
   padding: 13px 24px;
-  border-radius: 16px;
+  border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.28);
   background: transparent;
   color: #ffffff;
@@ -5153,13 +5156,39 @@ body::before {
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  transition: all 0.25s ease;
+  transform: translateZ(0);
+  transition: transform 0.3s ease, border-color 0.3s ease, color 0.35s ease;
   cursor: pointer;
 }
 
-.mesa-btn-outline:hover {
-  border-color: #d9e38a;
-  color: #d9e38a;
+.mesa-btn-outline::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #d9e38a;
+  border-radius: 50% 50% 0 0;
+  transform: translateY(101%);
+  transition:
+    transform 0.5s cubic-bezier(0.4, 0, 0, 1),
+    border-radius 0.5s cubic-bezier(0.4, 0, 0, 1);
+  pointer-events: none;
+}
+
+@media (pointer: fine) {
+  .mesa-btn-outline:hover {
+    border-color: #d9e38a;
+    color: #081414;
+    transform: scaleX(1.02);
+    transition: transform 0.6s cubic-bezier(0.34, 5.56, 0.64, 1), border-color 0.3s ease, color 0.35s ease;
+  }
+
+  .mesa-btn-outline:hover::before,
+  .mesa-btn-outline:focus-visible::before {
+    border-radius: 0;
+    transform: translateY(0);
+    transition-duration: 0.5s, 0.9s;
+  }
 }
 
 @keyframes mesa-marquee {
@@ -12221,6 +12250,9 @@ body::before {
 }
 
 .hm-btn-lime {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -12233,12 +12265,36 @@ body::before {
   font-weight: 700;
   border: 1px solid #d9e38a;
   cursor: pointer;
-  transition: transform 0.2s ease, background-color 0.2s ease;
+  transform: translateZ(0);
+  transition: transform 0.3s ease, border-color 0.3s ease;
 }
 
-.hm-btn-lime:hover {
-  background: #e5ed9f;
-  transform: translateY(-1px);
+.hm-btn-lime::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #ebf3a8;
+  border-radius: 50% 50% 0 0;
+  transform: translateY(101%);
+  transition:
+    transform 0.5s cubic-bezier(0.4, 0, 0, 1),
+    border-radius 0.5s cubic-bezier(0.4, 0, 0, 1);
+  pointer-events: none;
+}
+
+@media (pointer: fine) {
+  .hm-btn-lime:hover {
+    transform: scaleX(1.02);
+    transition: transform 0.6s cubic-bezier(0.34, 5.56, 0.64, 1), border-color 0.3s ease;
+  }
+
+  .hm-btn-lime:hover::before,
+  .hm-btn-lime:focus-visible::before {
+    border-radius: 0;
+    transform: translateY(0);
+    transition-duration: 0.5s, 0.9s;
+  }
 }
 
 .hm-btn-lime:focus-visible,
@@ -12258,6 +12314,9 @@ body::before {
 }
 
 .hm-btn-ghost {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -12268,15 +12327,86 @@ body::before {
   color: #f4f7f2;
   font-size: 0.88rem;
   font-weight: 600;
-  border: 1px solid rgba(217, 227, 138, 0.35);
+  border: 1px solid rgba(217, 227, 138, 0.38);
   cursor: pointer;
-  transition: border-color 0.2s ease, color 0.2s ease, background-color 0.2s ease;
+  transform: translateZ(0);
+  transition: transform 0.3s ease, border-color 0.3s ease, color 0.35s ease;
 }
 
-.hm-btn-ghost:hover {
-  border-color: #d9e38a;
-  color: #d9e38a;
-  background: rgba(217, 227, 138, 0.06);
+.hm-btn-ghost::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #d9e38a;
+  border-radius: 50% 50% 0 0;
+  transform: translateY(101%);
+  transition:
+    transform 0.5s cubic-bezier(0.4, 0, 0, 1),
+    border-radius 0.5s cubic-bezier(0.4, 0, 0, 1);
+  pointer-events: none;
+}
+
+@media (pointer: fine) {
+  .hm-btn-ghost:hover {
+    border-color: #d9e38a;
+    color: #081414;
+    transform: scaleX(1.02);
+    transition: transform 0.6s cubic-bezier(0.34, 5.56, 0.64, 1), border-color 0.3s ease, color 0.35s ease;
+  }
+
+  .hm-btn-ghost:hover::before,
+  .hm-btn-ghost:focus-visible::before {
+    border-radius: 0;
+    transform: translateY(0);
+    transition-duration: 0.5s, 0.9s;
+  }
+}
+
+.cb-roll-title {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+  line-height: 1.2;
+}
+
+.cb-roll-title > span {
+  display: inline-block;
+  transition: transform 0.8s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.cb-roll-title > span::after {
+  content: attr(data-text);
+  position: absolute;
+  top: 110%;
+  left: 0;
+  display: block;
+  color: #081414;
+  white-space: nowrap;
+}
+
+@media (pointer: fine) {
+  button:hover > .cb-roll-title > span,
+  button:focus-visible > .cb-roll-title > span {
+    transform: translateY(-110%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hm-btn-lime,
+  .hm-btn-lime::before,
+  .hm-btn-ghost,
+  .hm-btn-ghost::before,
+  .hm-toolkit-tab,
+  .hm-toolkit-tab::before,
+  .cb-roll-title > span {
+    transition-duration: 0.01ms !important;
+  }
+  .hm-btn-lime:hover,
+  .hm-btn-ghost:hover,
+  .hm-toolkit-tab:hover {
+    transform: none !important;
+  }
 }
 
 .hm-text-link {
@@ -12603,20 +12733,52 @@ body::before {
 }
 
 .hm-toolkit-tab {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 0.62rem 1.05rem;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.14);
   background: #0b1818;
-  color: rgba(244, 247, 242, 0.8);
+  color: rgba(244, 247, 242, 0.84);
   font-size: 0.84rem;
   font-weight: 600;
   cursor: pointer;
-  transition: all 0.2s ease;
+  transform: translateZ(0);
+  transition: transform 0.3s ease, border-color 0.3s ease, color 0.35s ease;
 }
 
-.hm-toolkit-tab:hover {
-  border-color: rgba(217, 227, 138, 0.45);
-  color: #ffffff;
+.hm-toolkit-tab::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: #d9e38a;
+  border-radius: 50% 50% 0 0;
+  transform: translateY(101%);
+  transition:
+    transform 0.5s cubic-bezier(0.4, 0, 0, 1),
+    border-radius 0.5s cubic-bezier(0.4, 0, 0, 1);
+  pointer-events: none;
+}
+
+@media (pointer: fine) {
+  .hm-toolkit-tab:not(.is-active):hover {
+    border-color: #d9e38a;
+    color: #081414;
+    transform: scaleX(1.02);
+    transition: transform 0.6s cubic-bezier(0.34, 5.56, 0.64, 1), border-color 0.3s ease, color 0.35s ease;
+  }
+
+  .hm-toolkit-tab:not(.is-active):hover::before,
+  .hm-toolkit-tab:not(.is-active):focus-visible::before {
+    border-radius: 0;
+    transform: translateY(0);
+    transition-duration: 0.5s, 0.9s;
+  }
 }
 
 .hm-toolkit-tab.is-active {
@@ -12624,6 +12786,10 @@ body::before {
   border-color: #d9e38a;
   color: #081414;
   font-weight: 700;
+}
+
+.hm-toolkit-tab.is-active .cb-roll-title > span {
+  transform: none !important;
 }
 
 .hm-toolkit-panel {

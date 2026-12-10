@@ -120,8 +120,9 @@ export function HomeBundlesSection({ navigate }: { navigate: Navigate }) {
                 )}
               </div>
               <div className="card-actions" style={{ marginTop: 14 }}>
-                <button className="button" onClick={() => navigate(`/bundle/${b.slug}`)}>
-                  View Bundle <Icon name="arrow" />
+                <button type="button" className="hm-btn-lime hm-btn-sm" onClick={() => navigate(`/bundle/${b.slug}`)}>
+                  <span>View Bundle</span>
+                  <Icon name="arrow" size={14} />
                 </button>
               </div>
             </div>
@@ -210,8 +211,11 @@ export function BundlesCataloguePage({ navigate }: { navigate: Navigate }) {
           <div className="empty-state">
             <h3>No matching bundles found</h3>
             <p>Check back soon or browse our individual courses.</p>
-            <button className="button" onClick={() => navigate("/courses")}>
-              Browse Courses
+            <button type="button" className="ed-btn-primary" onClick={() => navigate("/courses")}>
+              <span>Browse Courses</span>
+              <span className="ed-btn-primary__icon" aria-hidden="true">
+                <Icon name="arrow" size={16} />
+              </span>
             </button>
           </div>
         ) : (
@@ -257,8 +261,9 @@ export function BundlesCataloguePage({ navigate }: { navigate: Navigate }) {
                     )}
                   </div>
                   <div className="card-actions" style={{ marginTop: 14, display: "flex", gap: 10 }}>
-                    <button className="button" onClick={() => navigate(`/bundle/${b.slug}`)}>
-                      View Bundle <Icon name="arrow" />
+                    <button type="button" className="hm-btn-lime hm-btn-sm" onClick={() => navigate(`/bundle/${b.slug}`)}>
+                      <span>View Bundle</span>
+                      <Icon name="arrow" size={14} />
                     </button>
                   </div>
                 </div>
